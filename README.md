@@ -2,7 +2,7 @@
 
 Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port and patchset for **Qualcomm Snapdragon 8cx Gen 3 (SC8280XP / Adreno 690)** on **Windows 11 ARM64**, bridging userspace Vulkan/OpenGL through Qualcomm's `libgsluser.dll` to `qcdxkm8280.sys` — with **ARM64X single hybrid DLL** support (serving both ARM64 and x64 apps) and **no kernel driver modification / HVCI stays enabled**.
 
-> **Status**: Private working repository for reviewing changes before open-source release.
+> **Status**: Public release — see [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) for prebuilt ARM64X Turnip + Zink binaries and one-click installer.
 
 ## Authors & Credits
 
