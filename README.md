@@ -1,25 +1,41 @@
 # mesa-8280xp-woa
 
-Mesa `26.3.1` (Turnip Vulkan + Zink OpenGL) port and patches for **Qualcomm Snapdragon 8cx Gen 3 (SC8280XP / Adreno 690)** on **Windows 11 ARM64 (WoA)**, bridging userspace Vulkan/OpenGL through Qualcomm's `libgsluser.dll` to `qcdxkm8280.sys`.
+Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port and patchset for **Qualcomm Snapdragon 8cx Gen 3 (SC8280XP / Adreno 690)** on **Windows 11 ARM64**, bridging userspace Vulkan/OpenGL through Qualcomm's `libgsluser.dll` to `qcdxkm8280.sys` — with **ARM64X single hybrid DLL** support (serving both ARM64 and x64 apps) and **no kernel driver modification / HVCI stays enabled**.
 
-> **Status**: Private working repository for reviewing changes and preparing for future open-source release.
+> **Status**: Private working repository for reviewing changes before open-source release.
 
-## Authors
+## Authors & Credits
 
 - **KarenKastlana**
 - **Gemini** (Co-author)
+- Based on upstream [Mesa 26.3.1](https://www.mesa3d.org/) (MIT License)
+- Includes 7 cherry-picked/adapted patches from `strongtz/mesa` and `happyme531/mesa-turnip-windows` (see [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md))
+
+## Key Highlights (2026-12-15)
+
+- **Original Windows GSL Backend (`tu_knl_gsl.cc`)**: Bridges Turnip directly to Qualcomm's `libgsluser.dll` on SC8280XP (Adreno 690, `chip_id = 0x06090000`).
+- **ARM64X Single Hybrid DLL**: Built with VS 2022 Build Tools + `clang-cl` + `lld-link /machine:arm64x`, producing a single `vulkan_freedreno.dll` serving both native ARM64 and x64 processes.
+- **Windows Exit Crash Fix (`0xC0000005`)**: Fixed upstream `util_barrier_wait` / `util_queue_finish` race conditions on Windows (`u_thread.c`, `u_queue.c`).
+- **Adreno 690 Rendering & Performance Defaults**: Zero-env-var `sysmem` default (eliminating heavy-load GMEM artifacts), 8 native Adreno 690 `magic_raw` register overrides, `TU_DS_UBWC`, `TU_FIBERS_4X`, `TU_VSC_LARGE`, `TU_FORCE_THREAD128`, `TU_CCU_CONCURRENT=2`, and Windows IR3 disk cache enabled.
+- **Game/Emulator Compatibility**: Safe defaults verified with Eden ARM64 (*Super Mario Odyssey* — clean launch, accurate colors, 60 FPS), with optional Turbo env flags (`TU_EARLY_PREAMBLE_PS=1`, `TU_MUTABLE_UBWC=1`) for benchmarking.
+
+## Benchmarks (HUAWEI MateBook E Go / SC8280XP / Adreno 690)
+
+| Workload | Turnip `26.3.1` (ARM64X) | Qualcomm Native Vulkan | Notes |
+| :--- | :--- | :--- | :--- |
+| **3DMark Steel Nomad Light** (2560×1440 Windowed, Safe Default) | `7.68–7.83 FPS` | `8.36 FPS` (~1,128 pts) | Zero artifacts, `EXIT:0` |
+| **3DMark Steel Nomad Light** (2560×1440 Windowed, Turbo) | **`8.23–8.25 FPS` (~1,112–1,114 pts)** | `8.36 FPS` (~1,128 pts) | **~98.5%–98.7%** of native |
+| **3DMark Steel Nomad Light** (2560×1600 Fullscreen) | `~8.24 FPS` | `9.21 FPS` (~1,243 pts) | Gap due to D3D11/DXGI vs D3D12 zero-copy WSI |
+| **OpenGL 4.6 (Zink)** — GLview 7.4 (64-bit, 3.0–4.5) | `212–256 FPS` PASS | — | Runs via `vulkan-1.dll` |
+| **Eden ARM64** (*Super Mario Odyssey*) | **60 FPS** | — | Zero env vars, no artifacts/crashes |
+| **`vk_bench.exe` / `wsi_bench.exe`** | `838.2 GFLOPS` / `1148.2 FPS` | — | `EXIT:0` |
 
 ## Repository Structure
 
-- `mesa/` — The 39 files modified/added on top of upstream `mesa-26.3.1.tar.xz` (see the commit history for the exact diff against upstream Mesa `26.3.1`).
-  - Key additions/changes:
-    - `src/freedreno/vulkan/tu_knl_gsl.cc` (+1775 lines): Windows GSL backend for Turnip via `libgsluser.dll`
-    - `src/vulkan/wsi/wsi_common_win32.cpp` (+617 lines): Win32 WSI support updates
-    - `src/freedreno/vulkan/tu_device.cc`, `tu_cmd_buffer.cc`, `tu_shader.cc`, `tu_clear_blit.cc`, `tu_common.h`, `tu_image.cc`, `tu_lrz.cc`, `tu_wsi.cc`, etc.
-    - `src/freedreno/ir3/*`, `src/freedreno/common/*`, `src/util/*`, `src/vulkan/util/*`
+- `mesa/` — The 39 files modified/added on top of upstream `mesa-26.3.1.tar.xz` (see Commit `74783e9` for the full diff).
 - `patches/mesa-26.3.1-8280xp-woa.patch` — Unified patch against upstream `mesa-26.3.1.tar.xz` (`39 files changed, 2786 insertions(+), 147 deletions(-)`).
-- `build-config/` — MinGW cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
-- `docs/` — Project context, status, decisions, and evidence notes for the SC8280XP Mesa stack.
+- `build-config/` — Cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
+- `docs/` — Detailed project status, architecture context, decisions, and evidence logs ([docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)).
 
 ## Applying the Patch to Upstream Mesa 26.3.1
 
@@ -31,4 +47,4 @@ git apply /path/to/patches/mesa-26.3.1-8280xp-woa.patch
 
 ## License
 
-This repository contains patches and build configurations for [Mesa](https://www.mesa3d.org/), which is licensed under the MIT License (and other compatible open-source licenses as documented in upstream Mesa's `docs/license.rst`).
+This repository contains patches and build configurations for [Mesa](https://www.mesa3d.org/), licensed under the MIT License (and other compatible open-source licenses as documented in upstream Mesa's `docs/license.rst`).
