@@ -43,17 +43,26 @@ C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Micr
 
 ## Repository Structure
 
-- `mesa/` — The 39 files modified/added on top of upstream `mesa-26.3.1.tar.xz` (see Commit `74783e9` for the full diff).
-- `patches/mesa-26.3.1-8280xp-woa.patch` — Unified patch against upstream `mesa-26.3.1.tar.xz` (`39 files changed, 2786 insertions(+), 147 deletions(-)`).
-- `build-config/` — Cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
+- `mesa/` — Modified/added source and Meson build files (`meson.options`, `src/freedreno/vulkan/meson.build`, `tu_knl_gsl.cc`, and all SC8280XP/Windows fixes) on top of upstream `mesa-26.3.1.tar.xz`.
+- `patches/mesa-26.3.1-8280xp-woa.patch` — Unified C/C++ source patch against upstream `mesa-26.3.1.tar.xz` (note: also copy `mesa/meson.options` and `mesa/src/freedreno/vulkan/meson.build` for `-Dfreedreno-kmds=gsl`).
+- `build-config/` — Native MSVC `clang-cl` configs for ARM64X (`arm64-msvc.ini`, `arm64ec-msvc.ini`) and legacy `llvm-mingw` cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
+- `scripts/` — ARM64X build & link automation (`build-arm64x.ps1`, `gen_arm64x.py`), process-scoped launchers (`run-with-turnip.cmd`, `run-with-turnip-turbo.cmd`), and the desktop management toolbox (`Turnip_8cx_Toolbox.ps1`).
 - `docs/` — Detailed project status, architecture context, decisions, and evidence logs ([docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)).
 
-## Applying the Patch to Upstream Mesa 26.3.1
+## Applying the Patch & Building ARM64X
 
 ```bash
 tar -xf mesa-26.3.1.tar.xz
 cd mesa-26.3.1
 git apply /path/to/patches/mesa-26.3.1-8280xp-woa.patch
+cp /path/to/mesa/meson.options ./meson.options
+cp /path/to/mesa/src/freedreno/vulkan/meson.build ./src/freedreno/vulkan/meson.build
+```
+
+To build the single hybrid **ARM64X** `vulkan_freedreno.dll` on Windows 11 ARM64 (requires VS 2022 Build Tools ARM64/ARM64EC + LLVM `clang-cl`/`lld-link` 22+ + Windows SDK 26100+):
+
+```powershell
+.\scripts\build-arm64x.ps1 -MesaSrc "D:\path\to\mesa-26.3.1" -BuildRoot "D:\path\to\build"
 ```
 
 ## License
