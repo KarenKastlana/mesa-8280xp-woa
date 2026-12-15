@@ -64,6 +64,9 @@
    - 零环境变量下正常启动、颜色正确、无闪退。
 4. **3DMark Steel Nomad Light（Vulkan）**：
    - **画面与稳定性**：抓帧与实机显示均清晰无花屏（已彻底解决原 12/5 版 866 分花屏问题）；冷/热缓存均稳定 `EXIT:0` 无崩溃。
+   - **3DMark UI 实测（ARM64X 单 DLL + `dzn_icd.x64.json` 放行，2026-12-15）**：
+     - 归档结果：`3DMark-SteelNomadLight-1096-20261215141849.3dmark-result`（`deviceName = "Turnip Adreno (TM) 690"`, `backend = "vulkan"`, `RENDERING_ADAPTER`）；
+     - 实测得分：**`1,096` 分（`8.12 FPS`）**，较 12/5 旧版 Turnip（`866` 分 / `6.42 FPS`）提升 **+26.5%**，几乎追平高通原厂 DX12（`1,108` 分）。
    - **窗口模式（2560×1440）**：
      - 默认安全兼容模式（ARM64X，零环境变量）：`7.68–7.83 FPS`（`EXIT:0`）；
      - Turbo 冲分模式（`TU_EARLY_PREAMBLE_PS=1` + `TU_MUTABLE_UBWC=1`，冷机）：**`8.23–8.25 FPS`（约 `1,112–1,114` 分）**，达到高通原生窗口模式（`8.3596 FPS` / 约 `1,128` 分）的 **~98.5%–98.7%**。
@@ -74,7 +77,7 @@
 
 ## 4. 已知限制与后续方向
 
-1. **3DMark UI 前端检测**：3DMark 图形界面（x64/SystemInfo）仍无法直接识别 Turnip，需通过命令行直接运行原生 ARM64 `3DMarkSteelNomad.exe`。
+1. **3DMark UI 前端检测（已解决，零改代码）**：在用户环境变量 `VK_DRIVER_FILES` 与 `VK_ICD_FILENAMES` 中将单一 ARM64X `turnip_icd.json` 与微软兼容包 `dzn_icd.x64.json` 拼接（`C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Microsoft.D3DMappingLayers_1.2608.3.0_arm64__8wekyb3d8bbwe\dzn_icd.x64.json`），即可让 x64 `adapter_info.exe` 返回 `vulkan11Supported: true` 放行 3DMark UI，而原生 ARM64 `3DMarkSteelNomad.exe` 自动跳过 `dzn_icd.x64.json` 直走 ARM64X Turnip（修改后需彻底重启 Steam）。
 2. **Vulkan 版本号**：上游 `tu_device.cc` 将 Vulkan 1.4 限制为 `chip >= 7`（Adreno 7xx+），Adreno 690 锁定报告 `1.3.363`（但 `maintenance5`、`maintenance6`、`dynamicRenderingLocalRead` 等核心扩展已开放，不建议强改版本号）。
 3. **社区 WDDM 后端适配范围**：`strongtz/mesa-turnip-windows` 与 `happyme531/mesa-turnip-windows` 的 `tu_knl_wddm.cc` 硬锁定 `QCT interface 4.50` + `chip 0x60c512`（Adreno X1-85），不可直接用于 SC8280XP / Adreno 690。
 4. **后续天花板突破方向**：若要消除全屏 ~10% 差距或摆脱 `libgsluser.dll`，需逆向适配 `qcdxkm8280.sys` 的 WDDM 私有接口或实现 D3D12 共享纹理零拷贝 WSI。

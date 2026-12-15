@@ -21,14 +21,25 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 
 ## Benchmarks (HUAWEI MateBook E Go / SC8280XP / Adreno 690)
 
-| Workload | Turnip `26.3.1` (ARM64X) | Qualcomm Native Vulkan | Notes |
+| Workload | Turnip `26.3.1` (ARM64X) | Qualcomm Native | Notes |
 | :--- | :--- | :--- | :--- |
+| **3DMark Steel Nomad Light** (3DMark UI Launch, Verified `2026-12-15`) | **`1,096` pts (`8.12 FPS`)** | `1,108` pts (DX12) / `1,219` pts (VK) | **+26.5%** vs old Turnip (`866` pts), zero artifacts |
 | **3DMark Steel Nomad Light** (2560×1440 Windowed, Safe Default) | `7.68–7.83 FPS` | `8.36 FPS` (~1,128 pts) | Zero artifacts, `EXIT:0` |
 | **3DMark Steel Nomad Light** (2560×1440 Windowed, Turbo) | **`8.23–8.25 FPS` (~1,112–1,114 pts)** | `8.36 FPS` (~1,128 pts) | **~98.5%–98.7%** of native |
 | **3DMark Steel Nomad Light** (2560×1600 Fullscreen) | `~8.24 FPS` | `9.21 FPS` (~1,243 pts) | Gap due to D3D11/DXGI vs D3D12 zero-copy WSI |
 | **OpenGL 4.6 (Zink)** — GLview 7.4 (64-bit, 3.0–4.5) | `212–256 FPS` PASS | — | Runs via `vulkan-1.dll` |
 | **Eden ARM64** (*Super Mario Odyssey*) | **60 FPS** | — | Zero env vars, no artifacts/crashes |
 | **`vk_bench.exe` / `wsi_bench.exe`** | `838.2 GFLOPS` / `1148.2 FPS` | — | `EXIT:0` |
+
+## 3DMark UI Launch Tip (Zero Code Changes)
+
+Set both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to:
+
+```text
+C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Microsoft.D3DMappingLayers_1.2608.3.0_arm64__8wekyb3d8bbwe\dzn_icd.x64.json
+```
+
+`adapter_info.exe` (x64) passes `vulkan11Supported: true` via `dzn_icd.x64.json`, while the native ARM64 `3DMarkSteelNomad.exe` automatically skips the x64 ICD and renders directly on the ARM64X Turnip DLL (restart Steam after updating env vars).
 
 ## Repository Structure
 
