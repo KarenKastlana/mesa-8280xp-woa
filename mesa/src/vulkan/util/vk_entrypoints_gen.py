@@ -59,7 +59,7 @@ extern "C" {
  * On MSVC, weak symbols are not well supported, so we use the functionally
  * equivalent /alternatename.
  */
-#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
+#if (!defined(_MSC_VER) || defined(__clang__)) && defined(VK_ENTRY_USE_WEAK)
 #define VK_ENTRY_WEAK __attribute__ ((weak))
 #else
 #define VK_ENTRY_WEAK
@@ -174,7 +174,7 @@ TEMPLATE_C = Template(COPYRIGHT + """
 #ifdef ${e.guard}
     % endif
     % for p in prefixes:
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 #ifdef _M_IX86
       % for args_size in [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 104]:
     #pragma comment(linker, "/alternatename:_${p}_${e.name}@${args_size}=_vk_entrypoint_stub@0")
@@ -189,7 +189,7 @@ TEMPLATE_C = Template(COPYRIGHT + """
     % if entrypoints == device_entrypoints:
       % for v in tmpl_variants:
     extern template
-    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
+    VKAPI_ATTR VK_ENTRY_WEAK ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
       % endfor
     % endif
 #endif
@@ -209,7 +209,7 @@ const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
     % endif
     .${e.name} = ${p}_${e.name},
     % if e.guard is not None:
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) || defined(__arm64ec__)
     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
 #endif // ${e.guard}
     % endif
@@ -226,7 +226,7 @@ const struct vk_${type}_entrypoint_table ${tmpl_prefix}_${type}_entrypoints_${en
     % endif
     .${e.name} = ${tmpl_prefix}_${e.name}${v},
     % if e.guard is not None:
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) || defined(__arm64ec__)
     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
 #endif // ${e.guard}
     % endif

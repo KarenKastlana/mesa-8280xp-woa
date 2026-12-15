@@ -383,8 +383,11 @@ ubwc_possible(struct tu_device *device,
     * image on-the-fly, but we don't know which image a binding corresponds to
     * and we can't change the descriptor so we can't do this.
     */
+   static int tu_uav_ubwc = -1;
+   if (tu_uav_ubwc < 0)
+      tu_uav_ubwc = debug_get_bool_option("TU_UAV_UBWC", false) ? 1 : 0;
    if (((usage | stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT) &&
-       !info->props.supports_uav_ubwc) {
+       !info->props.supports_uav_ubwc && tu_uav_ubwc != 1) {
       return false;
    }
 
@@ -609,7 +612,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
          vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
       if (!tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
                                                    fmt_list)) {
-         bool mutable_ubwc_fc = device->physical_device->info->props.ubwc_all_formats_compatible;
+         static int tu_mutable_ubwc = -1;
+         if (tu_mutable_ubwc < 0)
+            tu_mutable_ubwc = debug_get_bool_option("TU_MUTABLE_UBWC", false) ? 1 : 0;
+         bool mutable_ubwc_fc =
+            device->physical_device->info->props.ubwc_all_formats_compatible ||
+            tu_mutable_ubwc == 1;
 
          /* NV12 uses a special compression scheme for the Y channel which
           * doesn't support reinterpretation. We have to fall back to linear

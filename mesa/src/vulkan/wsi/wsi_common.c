@@ -1512,8 +1512,12 @@ wsi_CreateSwapchainKHR(VkDevice _device,
 
    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
        device->enabled_extensions.GOOGLE_display_timing) {
+      if (mtx_init(&swapchain->present_timing.lock, mtx_plain) != thrd_success) {
+         swapchain->destroy(swapchain, alloc);
+         *pSwapchain = VK_NULL_HANDLE;
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
       swapchain->present_timing.active = true;
-      mtx_init(&swapchain->present_timing.lock, 0);
 
       if (swapchain->present_timing.supported_query_stages & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) {
          for (uint32_t i = 0; i < swapchain->image_count; i++) {
@@ -2886,7 +2890,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw) {
+      if (wsi->sw && !swapchain->async_present) {
          wsi->WaitForFences(vk_device_to_handle(dev),
                             1, &swapchain->fences[image_index], true, ~0ull);
       }

@@ -305,6 +305,9 @@ static char *
 disasm_collect(struct ir3_shader_variant *v, uint8_t *mismatch_array,
                uint32_t *binary_data, uint32_t binary_size)
 {
+#ifdef _WIN32
+   return NULL;
+#else
    char *stream_data = NULL;
    size_t stream_size = 0;
    FILE *stream = open_memstream(&stream_data, &stream_size);
@@ -327,6 +330,7 @@ disasm_collect(struct ir3_shader_variant *v, uint8_t *mismatch_array,
 
    fclose(stream);
    return stream_data;
+#endif
 }
 
 static uint32_t
@@ -404,6 +408,9 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
 static struct ir3_shader_variant *
 create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v)
 {
+#ifdef _WIN32
+   return NULL;
+#else
    struct ir3_shader_variant *rt_v = alloc_variant(shader, &v->key, NULL, NULL);
    if (!rt_v)
       return NULL;
@@ -446,6 +453,7 @@ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v
 fail:
    ralloc_free(rt_v);
    return NULL;
+#endif
 }
 
 static void
@@ -471,6 +479,7 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
          ir3_shader_override_path && try_override_shader_variant(v, v->blake3_str);
 
       if (v->disasm_info.write_disasm || dbg_enabled || shader_overridden) {
+#ifndef _WIN32
          char *stream_data = NULL;
          size_t stream_size = 0;
          FILE *stream = open_memstream(&stream_data, &stream_size);
@@ -493,6 +502,19 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
          }
 
          free(stream_data);
+#else
+         if (dbg_enabled) {
+            const char *fpath = getenv("TU_DUMP_SHADER_FILE");
+            FILE *fout = (fpath && fpath[0]) ? fopen(fpath, "a") : stderr;
+            if (!fout) fout = stderr;
+            fprintf(fout, "Native code for %s shader %s blake3=%s:\n",
+                    ir3_shader_stage(v), v->name ? v->name : "", v->blake3_str);
+            ir3_shader_disasm(v, v->bin, fout);
+            fflush(fout);
+            if (fout != stderr)
+               fclose(fout);
+         }
+#endif
       }
    }
 }
@@ -1211,14 +1233,16 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
 
    dump_const_state(so, out);
 
-   foreach_input_n (instr, i, ir) {
-      reg = instr->dsts[0];
-      regid = reg->num;
-      fprintf(out, "@in(%sr%d.%c)\tin%d",
-              (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
-              "xyzw"[regid & 0x3], i);
-      fprintf(out, " (wrmask=0x%x)", reg->wrmask);
-      fprintf(out, "\n");
+   if (ir) {
+      foreach_input_n (instr, i, ir) {
+         reg = instr->dsts[0];
+         regid = reg->num;
+         fprintf(out, "@in(%sr%d.%c)\tin%d",
+                 (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
+                 "xyzw"[regid & 0x3], i);
+         fprintf(out, " (wrmask=0x%x)", reg->wrmask);
+         fprintf(out, "\n");
+      }
    }
 
    /* print pre-dispatch texture fetches: */
@@ -1247,7 +1271,7 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
 
    ir3_isa_disasm(bin, so->info.sizedwords * 4, out,
                   &(struct isa_decode_options){
-                     .gpu_id = ir->compiler->gen * 100,
+                     .gpu_id = (ir ? ir->compiler : so->compiler)->gen * 100,
                      .show_errors = true,
                      .branch_labels = true,
                      .no_match_cb = print_raw,
@@ -1360,6 +1384,18 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
    }
 
    fprintf(out, "\n");
+}
+
+void
+ir3_dump_raw_isa(uint32_t *bin, uint32_t sizedwords, FILE *out, unsigned gpu_id)
+{
+   struct isa_decode_options opts = {
+      .gpu_id = gpu_id,
+      .show_errors = true,
+      .branch_labels = true,
+      .no_match_cb = print_raw,
+   };
+   ir3_isa_disasm(bin, sizedwords * 4, out, &opts);
 }
 
 void

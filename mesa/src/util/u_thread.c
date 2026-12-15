@@ -233,6 +233,8 @@ void util_barrier_destroy(util_barrier *barrier)
 
 bool util_barrier_wait(util_barrier *barrier)
 {
+   bool ret;
+
    mtx_lock(&barrier->mutex);
 
    assert(barrier->waiters < barrier->count);
@@ -244,15 +246,17 @@ bool util_barrier_wait(util_barrier *barrier)
       do {
          cnd_wait(&barrier->condvar, &barrier->mutex);
       } while (sequence == barrier->sequence);
+      ret = false;
    } else {
       barrier->waiters = 0;
       barrier->sequence++;
       cnd_broadcast(&barrier->condvar);
+      ret = true;
    }
 
    mtx_unlock(&barrier->mutex);
 
-   return true;
+   return ret;
 }
 
 #endif

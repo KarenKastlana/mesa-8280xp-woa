@@ -41,6 +41,33 @@ size_t input_buffer_len = 256;
  * Return up to max_size chars from the current input_buffer.  Reads a new
  * line into the input_buffer if it is currently empty.
  */
+#ifdef _WIN32
+static int ir3_getline(char **lineptr, size_t *n, FILE *stream)
+{
+  if (!*lineptr || *n == 0) {
+    *n = 256;
+    *lineptr = malloc(*n);
+    if (!*lineptr) return -1;
+  }
+  size_t pos = 0;
+  int c;
+  while ((c = fgetc(stream)) != EOF) {
+    if (pos + 2 > *n) {
+      *n *= 2;
+      char *nb = realloc(*lineptr, *n);
+      if (!nb) return -1;
+      *lineptr = nb;
+    }
+    (*lineptr)[pos++] = (char)c;
+    if (c == '\n') break;
+  }
+  if (pos == 0 && c == EOF) return -1;
+  (*lineptr)[pos] = '\0';
+  return (int)pos;
+}
+#define getline ir3_getline
+#endif
+
 static size_t yy_input(char *buf, size_t max_size)
 {
   if (!input_buffer)

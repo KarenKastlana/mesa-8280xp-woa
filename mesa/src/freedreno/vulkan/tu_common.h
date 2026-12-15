@@ -11,7 +11,9 @@
 #define TU_COMMON_H
 
 #include <assert.h>
+#ifndef _MSC_VER
 #include <pthread.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +38,23 @@
 #include <vulkan/vulkan.h>
 
 #include "c11/threads.h"
+#ifdef _MSC_VER
+typedef mtx_t pthread_mutex_t;
+typedef cnd_t pthread_cond_t;
+typedef int pthread_condattr_t;
+static inline int pthread_mutex_init(pthread_mutex_t *m, const void *attr) { (void)attr; return mtx_init(m, mtx_plain) == thrd_success ? 0 : -1; }
+static inline int pthread_mutex_destroy(pthread_mutex_t *m) { mtx_destroy(m); return 0; }
+static inline int pthread_mutex_lock(pthread_mutex_t *m) { return mtx_lock(m) == thrd_success ? 0 : -1; }
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) { return mtx_unlock(m) == thrd_success ? 0 : -1; }
+static inline int pthread_condattr_init(pthread_condattr_t *a) { *a = 0; return 0; }
+static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
+static inline int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a) { (void)a; return cnd_init(c) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_destroy(pthread_cond_t *c) { cnd_destroy(c); return 0; }
+static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { return cnd_wait(c, m) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts) { return cnd_timedwait(c, m, ts) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_broadcast(pthread_cond_t *c) { return cnd_broadcast(c) == thrd_success ? 0 : -1; }
+static inline int pthread_cond_signal(pthread_cond_t *c) { return cnd_signal(c) == thrd_success ? 0 : -1; }
+#endif
 #include "util/bitscan.h"
 #include "util/detect_os.h"
 #include "util/list.h"

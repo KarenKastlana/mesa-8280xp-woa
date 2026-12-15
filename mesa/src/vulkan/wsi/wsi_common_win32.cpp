@@ -36,7 +36,8 @@
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
+#include <d3d11.h>
 #include <directx/d3d12.h>
 #include <dxguids/dxguids.h>
 
@@ -45,6 +46,13 @@
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"      // warning: cast to pointer from integer of different size
 #endif
+
+/* Inline COM IIDs to avoid static link dependencies on dxguid/d3d11 */
+static const GUID TU_IID_IDXGIDevice     = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+static const GUID TU_IID_IDXGIAdapter    = { 0x2411e7e1, 0x12ac, 0x4ccf, { 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0 } };
+static const GUID TU_IID_IDXGIFactory2   = { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } };
+static const GUID TU_IID_IDXGIFactory5   = { 0x7632e1f5, 0xee65, 0x4dca, { 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d } };
+static const GUID TU_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
 struct wsi_win32;
 
@@ -59,6 +67,17 @@ struct wsi_win32 {
       IDXGIFactory4 *factory;
       IDCompositionDevice *dcomp;
    } dxgi;
+   struct {
+      mtx_t mutex;
+      bool mutex_init;
+      bool initialized;
+      bool available;
+      bool allow_tearing;
+      HMODULE d3d11_mod;
+      ID3D11Device *device;
+      ID3D11DeviceContext *context;
+      IDXGIFactory2 *factory;
+   } d3d11;
 };
 
 enum wsi_win32_image_state {
@@ -107,8 +126,26 @@ struct wsi_win32_swapchain {
    uint64_t                     flip_sequence;
    VkResult                     status;
    VkExtent2D                 extent;
+   VkFormat                   image_format;
+   uint32_t                   created_client_w;
+   uint32_t                   created_client_h;
    HWND wnd;
    HDC chain_dc;
+   struct {
+      IDXGISwapChain1        *swapchain;
+      bool                    allow_tearing;
+   } d3d11;
+   struct {
+      bool                    enabled;
+      bool                    stop;
+      thrd_t                  thread;
+      mtx_t                   mutex;
+      cnd_t                   cond;
+      uint32_t                queue[16];
+      uint32_t                head;
+      uint32_t                tail;
+      uint32_t                count;
+   } present_worker;
    struct wsi_win32_image     images[0];
 };
 
@@ -415,15 +452,11 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
                                     uint32_t* pPresentModeCount,
                                     VkPresentModeKHR* pPresentModes)
 {
-   const VkPresentModeKHR *array;
-   size_t array_size;
-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
-      array = present_modes_gdi;
-      array_size = ARRAY_SIZE(present_modes_gdi);
-   } else {
-      array = present_modes_dxgi;
-      array_size = ARRAY_SIZE(present_modes_dxgi);
-   }
+   /* Expose IMMEDIATE, MAILBOX, and FIFO on both the native D3D11/DXGI
+    * Flip-Model path and the direct-DIB fallback path. */
+   const VkPresentModeKHR *array = present_modes_dxgi;
+   size_t array_size = ARRAY_SIZE(present_modes_dxgi);
+   (void)present_modes_gdi;
 
    if (pPresentModes == NULL) {
       *pPresentModeCount = array_size;
@@ -558,6 +591,209 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static bool
+wsi_win32_can_use_d3d11_dxgi(void)
+{
+   const char *env_gdi = getenv("TU_WSI_GDI");
+   if (env_gdi && env_gdi[0] == '1')
+      return false;
+
+   /* If dxgi.dll or d3d11.dll is already loaded from outside Windows System32
+    * (for example, DXVK or vkd3d-proton in the application directory), do not
+    * initialize D3D11/DXGI or we would recurse back into Vulkan. */
+   const char *mods[] = { "dxgi.dll", "d3d11.dll" };
+   for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
+      HMODULE h = GetModuleHandleA(mods[i]);
+      if (!h)
+         continue;
+      char path[MAX_PATH];
+      DWORD n = GetModuleFileNameA(h, path, MAX_PATH);
+      if (n == 0 || n >= MAX_PATH)
+         return false;
+      char lower[MAX_PATH];
+      for (DWORD k = 0; k <= n; k++)
+         lower[k] = (path[k] >= 'A' && path[k] <= 'Z') ? (char)(path[k] + 32) : path[k];
+      if (!strstr(lower, "\\windows\\system32\\") &&
+          !strstr(lower, "\\windows\\syswow64\\"))
+         return false;
+   }
+   return true;
+}
+
+static bool
+wsi_win32_ensure_d3d11_locked(struct wsi_win32 *wsi)
+{
+   if (wsi->d3d11.initialized)
+      return wsi->d3d11.available;
+
+   wsi->d3d11.initialized = true;
+   wsi->d3d11.available = false;
+
+   if (!wsi_win32_can_use_d3d11_dxgi())
+      return false;
+
+   HMODULE d3d11_mod = LoadLibraryExA("d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (!d3d11_mod)
+      d3d11_mod = LoadLibraryA("d3d11.dll");
+   if (!d3d11_mod)
+      return false;
+
+   typedef HRESULT (WINAPI *PFN_D3D11_CREATE_DEVICE)(
+      IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+      const D3D_FEATURE_LEVEL *, UINT, UINT,
+      ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+   PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice =
+      (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
+   if (!pD3D11CreateDevice) {
+      FreeLibrary(d3d11_mod);
+      return false;
+   }
+
+   const D3D_FEATURE_LEVEL levels[] = {
+      D3D_FEATURE_LEVEL_11_1,
+      D3D_FEATURE_LEVEL_11_0,
+      D3D_FEATURE_LEVEL_10_0,
+   };
+   ID3D11Device *dev = NULL;
+   ID3D11DeviceContext *ctx = NULL;
+   HRESULT hr = pD3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
+                                   &dev, NULL, &ctx);
+   if (FAILED(hr) || !dev || !ctx) {
+      if (ctx) ctx->Release();
+      if (dev) dev->Release();
+      FreeLibrary(d3d11_mod);
+      return false;
+   }
+
+   IDXGIDevice *dxgi_dev = NULL;
+   IDXGIAdapter *adapter = NULL;
+   IDXGIFactory2 *factory = NULL;
+   hr = dev->QueryInterface(TU_IID_IDXGIDevice, (void **)&dxgi_dev);
+   if (SUCCEEDED(hr) && dxgi_dev)
+      hr = dxgi_dev->GetParent(TU_IID_IDXGIAdapter, (void **)&adapter);
+   if (SUCCEEDED(hr) && adapter)
+      hr = adapter->GetParent(TU_IID_IDXGIFactory2, (void **)&factory);
+
+   if (adapter) adapter->Release();
+   if (dxgi_dev) dxgi_dev->Release();
+
+   if (FAILED(hr) || !factory) {
+      if (factory) factory->Release();
+      ctx->Release();
+      dev->Release();
+      FreeLibrary(d3d11_mod);
+      return false;
+   }
+
+   BOOL allow_tearing = FALSE;
+   IDXGIFactory5 *factory5 = NULL;
+   if (SUCCEEDED(factory->QueryInterface(TU_IID_IDXGIFactory5, (void **)&factory5)) && factory5) {
+      if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                               &allow_tearing, sizeof(allow_tearing))))
+         allow_tearing = FALSE;
+      factory5->Release();
+   }
+
+   wsi->d3d11.d3d11_mod = d3d11_mod;
+   wsi->d3d11.device = dev;
+   wsi->d3d11.context = ctx;
+   wsi->d3d11.factory = factory;
+   wsi->d3d11.allow_tearing = (allow_tearing != FALSE);
+   wsi->d3d11.available = true;
+   return true;
+}
+
+static DXGI_FORMAT
+wsi_win32_vk_to_dxgi_format(VkFormat fmt)
+{
+   switch (fmt) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return DXGI_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return DXGI_FORMAT_R8G8B8A8_UNORM;
+   default:
+      return DXGI_FORMAT_UNKNOWN;
+   }
+}
+
+static void
+wsi_win32_try_create_d3d11_swapchain(wsi_win32_surface *surface,
+                                     struct wsi_win32 *wsi,
+                                     const VkSwapchainCreateInfoKHR *create_info,
+                                     struct wsi_win32_swapchain *chain)
+{
+   DXGI_FORMAT dxgi_fmt = wsi_win32_vk_to_dxgi_format(create_info->imageFormat);
+   if (dxgi_fmt == DXGI_FORMAT_UNKNOWN || !surface->base.hwnd)
+      return;
+
+   mtx_lock(&wsi->d3d11.mutex);
+
+   if (!wsi_win32_ensure_d3d11_locked(wsi)) {
+      mtx_unlock(&wsi->d3d11.mutex);
+      return;
+   }
+
+   /* DXGI allows only one Flip-Model swapchain per HWND at a time. If an old
+    * swapchain on this surface still holds one, release it before creating
+    * the replacement swapchain. */
+   if (surface->current_swapchain && surface->current_swapchain->d3d11.swapchain) {
+      wsi->d3d11.context->ClearState();
+      wsi->d3d11.context->Flush();
+      surface->current_swapchain->d3d11.swapchain->Release();
+      surface->current_swapchain->d3d11.swapchain = NULL;
+      surface->current_swapchain = NULL;
+   }
+
+   DXGI_SWAP_CHAIN_DESC1 desc = {};
+   desc.Width = create_info->imageExtent.width;
+   desc.Height = create_info->imageExtent.height;
+   desc.Format = dxgi_fmt;
+   desc.Stereo = FALSE;
+   desc.SampleDesc.Count = 1;
+   desc.SampleDesc.Quality = 0;
+   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   desc.BufferCount = MAX2(2u, MIN2(create_info->minImageCount, 3u));
+   desc.Scaling = DXGI_SCALING_STRETCH;
+   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+   desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+   desc.Flags = wsi->d3d11.allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+
+   IDXGISwapChain1 *sc = NULL;
+   HRESULT hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
+      wsi->d3d11.device, surface->base.hwnd, &desc, NULL, NULL, &sc);
+   bool tearing_ok = wsi->d3d11.allow_tearing;
+   if (FAILED(hr) && tearing_ok) {
+      desc.Flags = 0u;
+      tearing_ok = false;
+      hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
+         wsi->d3d11.device, surface->base.hwnd, &desc, NULL, NULL, &sc);
+   }
+
+   if (SUCCEEDED(hr) && sc) {
+      wsi->d3d11.factory->MakeWindowAssociation(
+         surface->base.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+      chain->d3d11.swapchain = sc;
+      chain->d3d11.allow_tearing = tearing_ok;
+      surface->current_swapchain = chain;
+   }
+
+   mtx_unlock(&wsi->d3d11.mutex);
+
+   const char *info_env = getenv("TU_WSI_INFO");
+   if (info_env && info_env[0] == '1') {
+      fprintf(stderr, "[Turnip WSI] swapchain %ux%u mode=%d backend=%s tearing=%d\n",
+              create_info->imageExtent.width, create_info->imageExtent.height,
+              (int)chain->base.present_mode,
+              chain->d3d11.swapchain ? "D3D11-DXGI-FLIP" : "GDI-DirectDIB",
+              (int)chain->d3d11.allow_tearing);
+   }
+}
+
 static VkResult
 wsi_win32_image_init(VkDevice device_h,
                      struct wsi_win32_swapchain *chain,
@@ -574,32 +810,9 @@ wsi_win32_image_init(VkDevice device_h,
    chain->wnd = win32_surface->hwnd;
    image->chain = chain;
 
-   if (chain->dxgi)
-      return VK_SUCCESS;
-
-   chain->chain_dc = GetDC(chain->wnd);
-   image->sw.dc = CreateCompatibleDC(chain->chain_dc);
-   HBITMAP bmp = NULL;
-
-   BITMAPINFO info = { 0 };
-   info.bmiHeader.biSize = sizeof(BITMAPINFO);
-   info.bmiHeader.biWidth = create_info->imageExtent.width;
-   info.bmiHeader.biHeight = -create_info->imageExtent.height;
-   info.bmiHeader.biPlanes = 1;
-   info.bmiHeader.biBitCount = 32;
-   info.bmiHeader.biCompression = BI_RGB;
-
-   bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
-   assert(bmp && image->sw.ppvBits);
-
-   SelectObject(image->sw.dc, bmp);
-
-   BITMAP header;
-   int status = GetObject(bmp, sizeof(BITMAP), &header);
-   (void)status;
-   image->sw.bmp_row_pitch = header.bmWidthBytes;
-   image->sw.bmp = bmp;
-
+   /* Both the D3D11/DXGI Flip-Model path and the direct SetDIBitsToDevice
+    * fallback present directly from image->base.cpu_map without allocating
+    * intermediate GDI DIB sections. */
    return VK_SUCCESS;
 }
 
@@ -625,10 +838,33 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
+   if (chain->present_worker.enabled) {
+      mtx_lock(&chain->present_worker.mutex);
+      chain->present_worker.stop = true;
+      cnd_broadcast(&chain->present_worker.cond);
+      mtx_unlock(&chain->present_worker.mutex);
+      thrd_join(chain->present_worker.thread, NULL);
+      cnd_destroy(&chain->present_worker.cond);
+      mtx_destroy(&chain->present_worker.mutex);
+      chain->present_worker.enabled = false;
+   }
+
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
 
-   DeleteDC(chain->chain_dc);
+   if (chain->chain_dc)
+      ReleaseDC(chain->wnd, chain->chain_dc);
+
+   if (chain->d3d11.swapchain) {
+      mtx_lock(&chain->wsi->d3d11.mutex);
+      if (chain->wsi->d3d11.context) {
+         chain->wsi->d3d11.context->ClearState();
+         chain->wsi->d3d11.context->Flush();
+      }
+      chain->d3d11.swapchain->Release();
+      chain->d3d11.swapchain = NULL;
+      mtx_unlock(&chain->wsi->d3d11.mutex);
+   }
 
    if (chain->surface->current_swapchain == chain)
       chain->surface->current_swapchain = NULL;
@@ -742,6 +978,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
    return result;
 }
 
+static bool
+wsi_win32_is_out_of_date(struct wsi_win32_swapchain *chain)
+{
+   if (!chain->wnd)
+      return false;
+   RECT rc;
+   if (!GetClientRect(chain->wnd, &rc))
+      return false;
+   uint32_t cur_w = (uint32_t)(rc.right - rc.left);
+   uint32_t cur_h = (uint32_t)(rc.bottom - rc.top);
+   if (cur_w == 0 || cur_h == 0)
+      return false;
+   return (cur_w != chain->created_client_w || cur_h != chain->created_client_h);
+}
+
 static VkResult
 wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                              const VkAcquireNextImageInfoKHR *info,
@@ -753,6 +1004,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
    /* Bail early if the swapchain is broken */
    if (chain->status != VK_SUCCESS)
       return chain->status;
+
+   if (!chain->dxgi && wsi_win32_is_out_of_date(chain))
+      return VK_ERROR_OUT_OF_DATE_KHR;
 
    /* acquire timeout has to be explicitly handled for sw wsi */
    if (!chain->dxgi)
@@ -824,6 +1078,205 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 }
 
 static VkResult
+wsi_win32_present_image_d3d11(struct wsi_win32_swapchain *chain,
+                              struct wsi_win32_image *image)
+{
+   struct wsi_win32 *wsi = chain->wsi;
+   VkResult result = VK_SUCCESS;
+
+   mtx_lock(&wsi->d3d11.mutex);
+
+   if (!chain->d3d11.swapchain || !wsi->d3d11.context) {
+      mtx_unlock(&wsi->d3d11.mutex);
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
+   ID3D11Texture2D *backbuf = NULL;
+   static int stats_on = -1;
+   if (stats_on < 0) {
+      const char *e = getenv("TU_FRAME_STATS");
+      stats_on = (e && e[0] == '1') ? 1 : 0;
+   }
+   LARGE_INTEGER qf = {}, qt0 = {}, qt1 = {}, qt2 = {};
+   if (stats_on) {
+      QueryPerformanceFrequency(&qf);
+      QueryPerformanceCounter(&qt0);
+   }
+   HRESULT hr = chain->d3d11.swapchain->GetBuffer(
+      0, TU_IID_ID3D11Texture2D, (void **)&backbuf);
+   if (SUCCEEDED(hr) && backbuf) {
+      wsi->d3d11.context->UpdateSubresource(
+         backbuf, 0, NULL,
+         image->base.cpu_map,
+         (UINT)image->base.row_pitches[0],
+         0);
+      backbuf->Release();
+   }
+   if (stats_on) QueryPerformanceCounter(&qt1);
+
+   UINT sync_interval = 0;
+   UINT present_flags = 0;
+   if (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR) {
+      sync_interval = 1;
+   } else if (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+              chain->d3d11.allow_tearing) {
+      present_flags = DXGI_PRESENT_ALLOW_TEARING;
+   }
+
+   hr = chain->d3d11.swapchain->Present(sync_interval, present_flags);
+   if (hr == DXGI_ERROR_INVALID_CALL && (present_flags & DXGI_PRESENT_ALLOW_TEARING)) {
+      hr = chain->d3d11.swapchain->Present(0, 0);
+   }
+   if (stats_on) {
+      QueryPerformanceCounter(&qt2);
+      static double sum_up = 0, sum_pr = 0;
+      static int cnt = 0;
+      sum_up += (double)(qt1.QuadPart - qt0.QuadPart) * 1000.0 / qf.QuadPart;
+      sum_pr += (double)(qt2.QuadPart - qt1.QuadPart) * 1000.0 / qf.QuadPart;
+      cnt++;
+      if (cnt % 30 == 0) {
+         fprintf(stderr, "[WSI-STAT] n=%d avg_upload=%.2fms avg_present=%.2fms\n",
+                 cnt, sum_up / 30.0, sum_pr / 30.0);
+         fflush(stderr);
+         sum_up = 0; sum_pr = 0;
+      }
+   }
+
+   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+      result = VK_ERROR_DEVICE_LOST;
+
+   mtx_unlock(&wsi->d3d11.mutex);
+   return result;
+}
+
+static VkResult
+wsi_win32_present_image_now(struct wsi_win32_swapchain *chain,
+                            struct wsi_win32_image *image)
+{
+   if (chain->d3d11.swapchain)
+      return wsi_win32_present_image_d3d11(chain, image);
+
+   /* Zero-intermediate-copy direct GDI presentation (used when DXGI is
+    * overridden by DXVK/vkd3d-proton or TU_WSI_GDI=1 is requested). */
+   HDC dst_dc = GetDC(chain->wnd);
+   if (dst_dc && image->base.cpu_map) {
+      const uint32_t pitch = image->base.row_pitches[0];
+      if ((pitch & 3u) == 0 && pitch >= chain->extent.width * 4u) {
+         RECT rc = { 0, 0, (LONG)chain->extent.width, (LONG)chain->extent.height };
+         int dst_w = (int)chain->extent.width;
+         int dst_h = (int)chain->extent.height;
+         if (GetClientRect(chain->wnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            dst_w = rc.right - rc.left;
+            dst_h = rc.bottom - rc.top;
+         }
+
+         struct {
+            BITMAPINFOHEADER hdr;
+            DWORD masks[3];
+         } bmi = {};
+         bmi.hdr.biSize = sizeof(BITMAPINFOHEADER);
+         bmi.hdr.biWidth = (LONG)(pitch / 4u);
+         bmi.hdr.biHeight = -(LONG)chain->extent.height;
+         bmi.hdr.biPlanes = 1;
+         bmi.hdr.biBitCount = 32;
+         if (chain->image_format == VK_FORMAT_R8G8B8A8_UNORM ||
+             chain->image_format == VK_FORMAT_R8G8B8A8_SRGB) {
+            bmi.hdr.biCompression = BI_BITFIELDS;
+            bmi.masks[0] = 0x000000FFu;
+            bmi.masks[1] = 0x0000FF00u;
+            bmi.masks[2] = 0x00FF0000u;
+         } else {
+            bmi.hdr.biCompression = BI_RGB;
+         }
+
+         if (dst_w == (int)chain->extent.width && dst_h == (int)chain->extent.height) {
+            SetDIBitsToDevice(dst_dc,
+                              0, 0, chain->extent.width, chain->extent.height,
+                              0, 0, 0, chain->extent.height,
+                              image->base.cpu_map, (const BITMAPINFO *)&bmi,
+                              DIB_RGB_COLORS);
+         } else {
+            SetStretchBltMode(dst_dc, COLORONCOLOR);
+            StretchDIBits(dst_dc,
+                          0, 0, dst_w, dst_h,
+                          0, 0, (int)chain->extent.width, (int)chain->extent.height,
+                          image->base.cpu_map, (const BITMAPINFO *)&bmi,
+                          DIB_RGB_COLORS, SRCCOPY);
+         }
+      }
+      ReleaseDC(chain->wnd, dst_dc);
+   }
+
+   return chain->status;
+}
+
+static int
+wsi_win32_present_worker_main(void *arg)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
+   const struct wsi_device *wsi = chain->base.wsi;
+
+   for (;;) {
+      mtx_lock(&chain->present_worker.mutex);
+      while (chain->present_worker.count == 0 && !chain->present_worker.stop) {
+         cnd_wait(&chain->present_worker.cond, &chain->present_worker.mutex);
+      }
+      if (chain->present_worker.count == 0 && chain->present_worker.stop) {
+         mtx_unlock(&chain->present_worker.mutex);
+         break;
+      }
+      uint32_t image_index = chain->present_worker.queue[chain->present_worker.head];
+      chain->present_worker.head = (chain->present_worker.head + 1) % ARRAY_SIZE(chain->present_worker.queue);
+      chain->present_worker.count--;
+      bool stopping = chain->present_worker.stop;
+      mtx_unlock(&chain->present_worker.mutex);
+
+      struct wsi_win32_image *image = &chain->images[image_index];
+
+      static int wstats = -1;
+      if (wstats < 0) {
+         const char *e = getenv("TU_FRAME_STATS");
+         wstats = (e && e[0] == '1') ? 1 : 0;
+      }
+      LARGE_INTEGER wf = {}, wt0 = {}, wt1 = {};
+      if (wstats) { QueryPerformanceFrequency(&wf); QueryPerformanceCounter(&wt0); }
+
+      if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
+         wsi->WaitForFences(chain->base.device, 1,
+                            &chain->base.fences[image_index], true, ~0ull);
+      }
+
+      if (wstats) {
+         QueryPerformanceCounter(&wt1);
+         static LARGE_INTEGER prev_t = {};
+         static double sum_wait = 0, sum_dt = 0;
+         static int wcnt = 0;
+         sum_wait += (double)(wt1.QuadPart - wt0.QuadPart) * 1000.0 / wf.QuadPart;
+         if (prev_t.QuadPart)
+            sum_dt += (double)(wt1.QuadPart - prev_t.QuadPart) * 1000.0 / wf.QuadPart;
+         prev_t = wt1;
+         wcnt++;
+         if (wcnt % 30 == 0) {
+            double avg_dt = sum_dt / 30.0;
+            fprintf(stderr, "[FRAME-STAT] n=%d avg_frame=%.2fms (%.2f FPS) worker_fence_wait=%.2fms\n",
+                    wcnt, avg_dt, avg_dt > 0 ? 1000.0 / avg_dt : 0.0, sum_wait / 30.0);
+            fflush(stderr);
+            sum_wait = 0; sum_dt = 0;
+         }
+      }
+
+      if (!stopping) {
+         VkResult res = wsi_win32_present_image_now(chain, image);
+         if (res == VK_ERROR_DEVICE_LOST)
+            chain->status = res;
+      }
+
+      wsi_win32_set_image_idle(chain, image);
+   }
+   return 0;
+}
+
+static VkResult
 wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                         uint32_t image_index,
                         uint64_t present_id,
@@ -838,20 +1291,41 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
    if (chain->dxgi)
       return wsi_win32_queue_present_dxgi(chain, image, damage);
 
-   char *ptr = (char *)image->base.cpu_map;
-   char *dptr = (char *)image->sw.ppvBits;
+   if (chain->present_worker.enabled) {
+      mtx_lock(&chain->acquire_mutex);
+      image->state = WSI_IMAGE_QUEUED;
+      mtx_unlock(&chain->acquire_mutex);
 
-   for (unsigned h = 0; h < chain->extent.height; h++) {
-      memcpy(dptr, ptr, chain->extent.width * 4);
-      dptr += image->sw.bmp_row_pitch;
-      ptr += image->base.row_pitches[0];
+      mtx_lock(&chain->present_worker.mutex);
+      if (chain->present_worker.count < ARRAY_SIZE(chain->present_worker.queue)) {
+         chain->present_worker.queue[chain->present_worker.tail] = image_index;
+         chain->present_worker.tail = (chain->present_worker.tail + 1) % ARRAY_SIZE(chain->present_worker.queue);
+         chain->present_worker.count++;
+         cnd_signal(&chain->present_worker.cond);
+         mtx_unlock(&chain->present_worker.mutex);
+      } else {
+         mtx_unlock(&chain->present_worker.mutex);
+         /* Ring full (unlikely): fall back to inline present */
+         if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
+            chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                           &chain->base.fences[image_index], true, ~0ull);
+         }
+         wsi_win32_present_image_now(chain, image);
+         wsi_win32_set_image_idle(chain, image);
+      }
+
+      if (chain->status == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
+         return VK_ERROR_OUT_OF_DATE_KHR;
+      return chain->status;
    }
-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
 
+   VkResult result = wsi_win32_present_image_now(chain, image);
    wsi_win32_set_image_idle(chain, image);
 
-   return chain->status;
+   if (result == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   return result;
 }
 
 static VkResult
@@ -1000,6 +1474,19 @@ wsi_win32_surface_create_swapchain(
    chain->base.queue_present = wsi_win32_queue_present;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->extent = create_info->imageExtent;
+   chain->image_format = create_info->imageFormat;
+   chain->wnd = surface->base.hwnd;
+   {
+      RECT rc;
+      if (surface->base.hwnd && GetClientRect(surface->base.hwnd, &rc) &&
+          rc.right > rc.left && rc.bottom > rc.top) {
+         chain->created_client_w = (uint32_t)(rc.right - rc.left);
+         chain->created_client_h = (uint32_t)(rc.bottom - rc.top);
+      } else {
+         chain->created_client_w = create_info->imageExtent.width;
+         chain->created_client_h = create_info->imageExtent.height;
+      }
+   }
 
    chain->wsi = wsi;
    chain->status = VK_SUCCESS;
@@ -1010,6 +1497,8 @@ wsi_win32_surface_create_swapchain(
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
       if (result != VK_SUCCESS)
          goto fail;
+   } else {
+      wsi_win32_try_create_d3d11_swapchain(surface, wsi, create_info, chain);
    }
 
    for (uint32_t image = 0; image < num_images; image++) {
@@ -1020,6 +1509,28 @@ wsi_win32_surface_create_swapchain(
          goto fail;
 
       chain->base.image_count++;
+   }
+
+   /* Enable async present worker for multi-buffered user-mode swapchains so
+    * GPU rendering of frame N+1 overlaps with waiting and presenting frame N. */
+   {
+      const char *sync_env = getenv("TU_WSI_SYNC");
+      if (!chain->dxgi && num_images >= 2 && !(sync_env && sync_env[0] == '1')) {
+         if (mtx_init(&chain->present_worker.mutex, mtx_plain) == thrd_success) {
+            if (cnd_init(&chain->present_worker.cond) == thrd_success) {
+               if (thrd_create(&chain->present_worker.thread,
+                               wsi_win32_present_worker_main, chain) == thrd_success) {
+                  chain->present_worker.enabled = true;
+                  chain->base.async_present = true;
+               } else {
+                  cnd_destroy(&chain->present_worker.cond);
+                  mtx_destroy(&chain->present_worker.mutex);
+               }
+            } else {
+               mtx_destroy(&chain->present_worker.mutex);
+            }
+         }
+      }
    }
 
    *swapchain_out = &chain->base;
@@ -1109,6 +1620,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
    wsi->alloc = alloc;
    wsi->wsi = wsi_device;
 
+   if (mtx_init(&wsi->d3d11.mutex, mtx_plain) == thrd_success)
+      wsi->d3d11.mutex_init = true;
+
    if (!wsi_device->sw) {
       wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
       if (!wsi->dxgi.factory) {
@@ -1156,6 +1670,17 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
       wsi->dxgi.factory->Release();
    if (wsi->dxgi.dcomp)
       wsi->dxgi.dcomp->Release();
+
+   if (wsi->d3d11.factory)
+      wsi->d3d11.factory->Release();
+   if (wsi->d3d11.context)
+      wsi->d3d11.context->Release();
+   if (wsi->d3d11.device)
+      wsi->d3d11.device->Release();
+   if (wsi->d3d11.d3d11_mod)
+      FreeLibrary(wsi->d3d11.d3d11_mod);
+   if (wsi->d3d11.mutex_init)
+      mtx_destroy(&wsi->d3d11.mutex);
 
    vk_free(alloc, wsi);
 }

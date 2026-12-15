@@ -125,6 +125,21 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+   {
+      const char *ep_ps = getenv("TU_EARLY_PREAMBLE_PS");
+      const char *ep_all = getenv("TU_EARLY_PREAMBLE");
+      const char *t128 = getenv("TU_FORCE_THREAD128");
+      const char *csdim = getenv("TU_CS_DIM_AUTO");
+      bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
+      bool t128_on = !t128 || !t128[0] || atoi(t128) != 0;
+      bool csdim_on = !csdim || !csdim[0] || atoi(csdim) != 0;
+      uint32_t tune_bits =
+         (device->dev_info.props.has_early_preamble ? 1u : 0u) |
+         (ep_ps_on ? 2u : 0u) |
+         (t128_on ? 4u : 0u) |
+         (csdim_on ? 8u : 0u);
+      _mesa_blake3_update(&ctx, &tune_bits, sizeof(tune_bits));
+   }
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -160,6 +175,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
 #endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface                 = true,
+#endif
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   .KHR_win32_surface                   = true,
 #endif
 #ifdef VK_USE_PLATFORM_XCB_KHR
    .KHR_xcb_surface                     = true,
@@ -268,7 +286,7 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
       .KHR_present_id = true,
       .KHR_present_id2 = true,
       .KHR_present_wait = true,
@@ -648,7 +666,7 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_pipeline_executable_properties */
    features->pipelineExecutableInfo = true;
 
-#ifdef TU_USE_WSI_PLATFORM
+#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
    /* VK_KHR_present_id */
    features->presentId = true;
 
@@ -897,11 +915,13 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_swapchain_maintenance1 */
    features->swapchainMaintenance1 = true;
 
+#ifndef _WIN32
    /* VK_KHR_present_id2 */
    features->presentId2 = true;
 
    /* VK_KHR_present_wait2 */
    features->presentWait2 = true;
+#endif
 #endif
 
    /* VK_EXT_texel_buffer_alignment */
@@ -971,9 +991,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
 {
    memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
    memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
-   memset(p->deviceLUID, 0, VK_LUID_SIZE);
-   p->deviceNodeMask = 0;
-   p->deviceLUIDValid = false;
+   if (pdevice->has_device_luid) {
+      memcpy(p->deviceLUID, pdevice->device_luid, VK_LUID_SIZE);
+      p->deviceNodeMask = 1;
+      p->deviceLUIDValid = true;
+   } else {
+      memset(p->deviceLUID, 0, VK_LUID_SIZE);
+      p->deviceNodeMask = 0;
+      p->deviceLUIDValid = false;
+   }
 
    p->subgroupSize = tu_subgroup_size(pdevice);
    p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1744,6 +1770,48 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 7:
    case 8: {
       device->dev_info = info;
+      if (device->dev_id.gpu_id == 690) {
+         if (debug_get_bool_option("TU_A690_NATIVE_REGS", true)) {
+            for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
+               if (!device->dev_info.magic_raw[i].reg)
+                  break;
+               switch (device->dev_info.magic_raw[i].reg) {
+               case 0xAE00: /* SP_DBG_ECO_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x00200000u;
+                  break;
+               case 0xB600: /* TPL1_DBG_ECO_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x05008000u;
+                  break;
+               case 0x9600: /* VPC_DBG_ECO_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x02000000u;
+                  break;
+               case 0x8E04: /* RB_DBG_ECO_CNTL */
+                  if (debug_get_bool_option("TU_A690_RB_8E04_18", true))
+                     device->dev_info.magic_raw[i].value = 0x00180000u;
+                  break;
+               case 0x9804: /* PC_MODE_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x0000001fu;
+                  break;
+               case 0x9805: /* PC_POWER_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x00000007u;
+                  break;
+               case 0xBE04: /* HLSQ_DBG_ECO_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x00000000u;
+                  break;
+               case 0x8E01: /* RB_RBP_CNTL */
+                  device->dev_info.magic_raw[i].value = 0x00000000u;
+                  break;
+               }
+            }
+         }
+         if (debug_get_bool_option("TU_EARLY_PREAMBLE", false) ||
+             debug_get_bool_option("TU_EARLY_PREAMBLE_PS", false))
+            device->dev_info.props.has_early_preamble = true;
+         if (debug_get_bool_option("TU_DS_UBWC", true))
+            device->dev_info.props.broken_ds_ubwc_quirk = false;
+         if (debug_get_bool_option("TU_FIBERS_4X", true))
+            device->dev_info.fibers_per_sp = 128 * 4 * 16;
+      }
       device->info = &device->dev_info;
 
       device->usable_gmem_size_gmem =
@@ -1773,7 +1841,10 @@ tu_physical_device_init(struct tu_physical_device *device,
       goto fail_free_name;
    }
 
-   device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
+   device->expose_double_threadsize =
+      info.props.supports_double_threadsize &&
+      !instance->drirc.misc.restrict_subgroup_size_64 &&
+      !debug_get_bool_option("TU_RESTRICT_SUBGROUP_64", false);
 
    device->level1_dcache_size = util_cache_granularity();
    device->has_cached_non_coherent_memory =
@@ -1924,7 +1995,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
    tu_wsi_finish(device);
 #endif
 
-   close(device->local_fd);
+   if (device->local_fd != -1)
+      close(device->local_fd);
    if (device->master_fd != -1)
       close(device->master_fd);
 
@@ -3049,7 +3121,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
     * is set, we pre-allocate a large VSC space so that performance testing can
     * get real data for GMEM without having to loop frames too many times.
     */
-   if (TU_DEBUG(GMEM_WARMUP)) {
+   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", true)) {
       device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
       device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
    } else {
@@ -3074,12 +3146,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    tu_bo_suballocator_init(&device->event_suballoc, device,
-      getpagesize(), TU_BO_ALLOC_INTERNAL_RESOURCE,
+      os_page_size, TU_BO_ALLOC_INTERNAL_RESOURCE,
       "event_suballoc");
 
    tu_bo_suballocator_init(
       &device->vis_stream_suballocator, device,
-      getpagesize(),
+      os_page_size,
       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                           TU_BO_ALLOC_ALLOW_DUMP),
       "vis_stream_suballoc");
@@ -3221,6 +3293,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                  "pthread condattr init");
       goto fail_timeline_cond;
    }
+#ifndef _WIN32
    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
       pthread_condattr_destroy(&condattr);
       result = vk_startup_errorf(physical_device->instance,
@@ -3228,6 +3301,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                  "pthread condattr clock setup");
       goto fail_timeline_cond;
    }
+#endif
    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
       pthread_condattr_destroy(&condattr);
       result = vk_startup_errorf(physical_device->instance,
@@ -3989,14 +4063,16 @@ sync_cache(VkDevice _device,
 {
    VK_FROM_HANDLE(tu_device, device, _device);
 
-   if (!device->physical_device->has_cached_non_coherent_memory) {
-      tu_finishme(
-         "data cache clean and invalidation are unsupported on this arch!");
-      return VK_SUCCESS;
-   }
-
    for (uint32_t i = 0; i < count; i++) {
       VK_FROM_HANDLE(tu_device_memory, mem, ranges[i].memory);
+      if (device->physical_device->memory.types[mem->vk.memory_type_index] &
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+         continue;
+      if (!device->physical_device->has_cached_non_coherent_memory) {
+         tu_finishme(
+            "data cache clean and invalidation are unsupported on this arch!");
+         return VK_SUCCESS;
+      }
       tu_bo_sync_cache(device, mem->bo, ranges[i].offset, ranges[i].size, op);
    }
 

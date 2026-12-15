@@ -957,7 +957,7 @@ struct ir3_shader_variant {
 
          /** The number of vertices in the TCS output patch. */
          uint8_t tcs_vertices_out;
-         enum gl_tess_spacing spacing:2; /*gl_tess_spacing*/
+         enum gl_tess_spacing spacing;
 
          /** Is the vertex order counterclockwise? */
          bool ccw:1;
@@ -1247,6 +1247,7 @@ struct ir3_shader *
 ir3_shader_passthrough_tcs(struct ir3_shader *vs, unsigned patch_vertices);
 void ir3_shader_destroy(struct ir3_shader *shader);
 void ir3_shader_disasm(struct ir3_shader_variant *so, uint32_t *bin, FILE *out);
+void ir3_dump_raw_isa(uint32_t *bin, uint32_t sizedwords, FILE *out, unsigned gpu_id);
 void ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
                                struct ir3_disasm_options *options);
 uint64_t ir3_shader_outputs(const struct ir3_shader *so);

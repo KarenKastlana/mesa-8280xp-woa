@@ -2180,13 +2180,22 @@ tu6_emit_xs(struct tu_crb &crb,
 
    enum a6xx_threadsize thrsz =
       xs->info.double_threadsize ? THREAD128 : THREAD64;
+   static int ep_ps_only = -1;
+   if (ep_ps_only < 0) {
+      const char *e = getenv("TU_EARLY_PREAMBLE_PS");
+      const char *ea = getenv("TU_EARLY_PREAMBLE");
+      ep_ps_only = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) :
+                   ((ea && ea[0] && atoi(ea) != 0) ? 0 : 1);
+   }
+   bool use_ep = xs->early_preamble &&
+                 (!ep_ps_only || stage == MESA_SHADER_FRAGMENT);
    switch (stage) {
    case MESA_SHADER_VERTEX:
       crb.add(A6XX_SP_VS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                 .fullregfootprint = xs->info.max_reg + 1,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
                                 .mergedregs = xs->mergedregs,
-                                .earlypreamble = xs->early_preamble, ));
+                                .earlypreamble = use_ep, ));
       crb.add(A6XX_SP_VS_INSTR_SIZE(xs->instrlen));
       crb.add(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0));
       crb.add(A6XX_SP_VS_BASE(.qword = binary_iova));
@@ -2205,7 +2214,7 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_HS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                 .fullregfootprint = xs->info.max_reg + 1,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
-                                .earlypreamble = xs->early_preamble, ));
+                                .earlypreamble = use_ep, ));
       crb.add(A6XX_SP_HS_INSTR_SIZE(xs->instrlen));
       crb.add(A6XX_SP_HS_PROGRAM_COUNTER_OFFSET(0));
       crb.add(A6XX_SP_HS_BASE(.qword = binary_iova));
@@ -2225,7 +2234,7 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_DS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                 .fullregfootprint = xs->info.max_reg + 1,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
-                                .earlypreamble = xs->early_preamble, ));
+                                .earlypreamble = use_ep, ));
       crb.add(A6XX_SP_DS_INSTR_SIZE(xs->instrlen));
       crb.add(A6XX_SP_DS_PROGRAM_COUNTER_OFFSET(0));
       crb.add(A6XX_SP_DS_BASE(.qword = binary_iova));
@@ -2244,7 +2253,7 @@ tu6_emit_xs(struct tu_crb &crb,
       crb.add(A6XX_SP_GS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                 .fullregfootprint = xs->info.max_reg + 1,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
-                                .earlypreamble = xs->early_preamble, ));
+                                .earlypreamble = use_ep, ));
       crb.add(A6XX_SP_GS_INSTR_SIZE(xs->instrlen));
       crb.add(A6XX_SP_GS_PROGRAM_COUNTER_OFFSET(0));
       crb.add(A6XX_SP_GS_BASE(.qword = binary_iova));
@@ -2269,7 +2278,7 @@ tu6_emit_xs(struct tu_crb &crb,
              * https://gitlab.freedesktop.org/anholt/mesa/-/commits/tu-inout-reg
              */
             .inoutregoverlap = true, .pixlodenable = xs->need_pixlod,
-            .earlypreamble = xs->early_preamble,
+            .earlypreamble = use_ep,
             .mergedregs = xs->mergedregs, ));
       if (CHIP >= A8XX) {
          crb.add(RB_PS_CNTL(CHIP,
@@ -2301,7 +2310,7 @@ tu6_emit_xs(struct tu_crb &crb,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
                                 .threadsize = thrsz,
                                 .computerrmodeen = xs->cs.round_robin_mode,
-                                .earlypreamble = xs->early_preamble,
+                                .earlypreamble = use_ep,
                                 .mergedregs = xs->mergedregs, ));
       crb.add(A6XX_SP_CS_INSTR_SIZE(xs->instrlen));
       crb.add(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0));
@@ -3244,10 +3253,10 @@ tu_upload_shader(struct tu_device *dev,
          size += vpc_size;
    }
 
-   pthread_mutex_lock(&dev->pipeline_mutex);
+   mtx_lock(&dev->pipeline_mutex);
    VkResult result = tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc,
                                           size * 4, 128);
-   pthread_mutex_unlock(&dev->pipeline_mutex);
+   mtx_unlock(&dev->pipeline_mutex);
 
    if (result != VK_SUCCESS)
       return result;
@@ -3283,9 +3292,9 @@ tu_upload_shader(struct tu_device *dev,
 
    result = tu_setup_pvtmem(dev, shader, &pvtmem_config, pvtmem_size, per_wave);
    if (result != VK_SUCCESS) {
-      pthread_mutex_lock(&dev->pipeline_mutex);
+      mtx_lock(&dev->pipeline_mutex);
       tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
-      pthread_mutex_unlock(&dev->pipeline_mutex);
+      mtx_unlock(&dev->pipeline_mutex);
       return result;
    }
 
@@ -4140,10 +4149,10 @@ tu_empty_shader_create(struct tu_device *dev,
    if (!shader)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   pthread_mutex_lock(&dev->pipeline_mutex);
+   mtx_lock(&dev->pipeline_mutex);
    VkResult result = tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc,
                                           32 * 4, 128);
-   pthread_mutex_unlock(&dev->pipeline_mutex);
+   mtx_unlock(&dev->pipeline_mutex);
 
    if (result != VK_SUCCESS) {
       vk_free(&dev->vk.alloc, shader);
@@ -4254,9 +4263,9 @@ tu_shader_destroy(struct tu_device *dev,
    tu_cs_finish(&shader->cs);
    TU_RMV(resource_destroy, dev, &shader->bo);
 
-   pthread_mutex_lock(&dev->pipeline_mutex);
+   mtx_lock(&dev->pipeline_mutex);
    tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
-   pthread_mutex_unlock(&dev->pipeline_mutex);
+   mtx_unlock(&dev->pipeline_mutex);
 
    if (shader->pvtmem_bo)
       tu_bo_finish(dev, shader->pvtmem_bo);

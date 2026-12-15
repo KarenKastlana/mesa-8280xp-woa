@@ -230,7 +230,12 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
        * correlated with dynamic branching).  For fp16 apps, the increased ALU
        * rate made it worth it regardless.
        */
-      if (!v->ir || uses_significant_16bit_alu(v)) {
+      static int force_t128 = -1;
+      if (force_t128 < 0) {
+         const char *e = getenv("TU_FORCE_THREAD128");
+         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+      }
+      if (!v->ir || force_t128 == 1 || uses_significant_16bit_alu(v)) {
          /* Check that doubling the threadsize wouldn't exceed the regfile size */
          return regs_count * 2 <= compiler->reg_size_vec4;
       } else {

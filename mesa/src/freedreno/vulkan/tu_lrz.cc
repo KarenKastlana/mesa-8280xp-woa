@@ -1520,8 +1520,14 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     * enable LRZ write.  But this would cause early-z/lrz to discard
     * fragments from draw A which should be visible due to draw B.
     */
+   static int force_no_cons_lrz = -1;
+   if (force_no_cons_lrz < 0)
+      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", true) ? 1 : 0;
+   bool no_cons_lrz = cmd->device->instance->drirc.misc.disable_conservative_lrz ||
+                      force_no_cons_lrz == 1;
+
    if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
-       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+       z_write_enable && !no_cons_lrz) {
       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
    }
 
@@ -1530,7 +1536,7 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     * of them, but also has color attachments.
     */
    if (blend_status == TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED &&
-       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+       z_write_enable && !no_cons_lrz) {
       if (cmd->state.lrz.color_written_with_z_test) {
          tu_lrz_disable_write_for_rp(cmd, "Depth write + no color writes");
       }

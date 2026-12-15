@@ -11,7 +11,9 @@
 #include "drm-uapi/drm_fourcc.h"
 
 #include "vk_util.h"
+#ifdef HAVE_LIBDRM
 #include "wsi_common_drm.h"
+#endif
 
 #include "tu_device.h"
 
@@ -38,7 +40,11 @@ tu_wsi_init(struct tu_physical_device *physical_device)
 {
    VkResult result;
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   const struct wsi_device_options options = { .sw_device = true };
+#else
    const struct wsi_device_options options = { .sw_device = false };
+#endif
    result = wsi_device_init(&physical_device->wsi_device,
                             tu_physical_device_to_handle(physical_device),
                             tu_wsi_proc_addr,
@@ -49,9 +55,14 @@ tu_wsi_init(struct tu_physical_device *physical_device)
    if (result != VK_SUCCESS)
       return result;
 
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+   const char *tiled_env = getenv("TU_WSI_TILED");
+   physical_device->wsi_device.wants_linear = (tiled_env && tiled_env[0] == '0');
+#else
    physical_device->wsi_device.supports_modifiers = true;
    physical_device->wsi_device.can_present_on_device =
       tu_wsi_can_present_on_device;
+#endif
 
    physical_device->vk.wsi_device = &physical_device->wsi_device;
 

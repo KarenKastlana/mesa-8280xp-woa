@@ -129,7 +129,12 @@ tu_env_deinit(void)
 static void
 tu_env_init_once(void)
 {
-   tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
+   const char *debug_env = os_get_option("TU_DEBUG");
+   tu_env.start_debug = tu_env.debug = parse_debug_string(debug_env, tu_debug_options);
+#ifdef _WIN32
+   if (!debug_env)
+      tu_env.start_debug = tu_env.debug = TU_DEBUG_SYSMEM;
+#endif
 
    if (TU_DEBUG(STARTUP))
       mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());
@@ -601,7 +606,11 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
    pthread_mutex_lock(&device->submit_mutex);
 
    struct timespec current_time;
+#ifdef _WIN32
+   timespec_get(&current_time, TIME_UTC);
+#else
    clock_gettime(CLOCK_MONOTONIC, &current_time);
+#endif
 
    if (timespec_sub_to_nsec(&current_time, &last_time) > 1000 * 1000 * 1000) {
       last_time = current_time;

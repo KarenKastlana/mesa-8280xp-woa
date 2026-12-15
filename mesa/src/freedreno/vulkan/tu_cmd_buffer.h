@@ -679,6 +679,7 @@ struct tu_cmd_state
 
    unsigned tile_render_pass_count;
    bool renderpass_cb_disabled;
+   bool in_compute_mode;
 };
 
 struct tu_vis_stream_patchpoint {

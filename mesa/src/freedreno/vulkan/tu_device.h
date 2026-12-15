@@ -98,6 +98,8 @@ struct tu_physical_device
    uint8_t driver_uuid[VK_UUID_SIZE];
    uint8_t device_uuid[VK_UUID_SIZE];
    uint8_t cache_uuid[VK_UUID_SIZE];
+   uint8_t device_luid[VK_LUID_SIZE];
+   bool has_device_luid;
 
    struct wsi_device wsi_device;
 

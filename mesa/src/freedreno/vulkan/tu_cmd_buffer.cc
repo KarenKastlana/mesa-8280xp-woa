@@ -727,7 +727,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
          .color_offset = color_offset
       ));
    } else if (CHIP == A6XX) {
-      tu_cs_emit_regs(cs, RB_CCU_CNTL(CHIP,
+      auto reg = RB_CCU_CNTL(CHIP,
          .gmem_fast_clear_disable =
             !dev->physical_device->info->props.has_gmem_fast_clear,
          .concurrent_resolve =
@@ -738,7 +738,19 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
          .depth_offset = depth_offset,
          .color_cache_size = color_cache_size,
          .color_offset = color_offset
-      ));
+      );
+      static int ccu_mode = -1, ccu_gmem_mode = -1;
+      if (ccu_mode < 0) {
+         const char *e = getenv("TU_CCU_CONCURRENT");
+         ccu_mode = (e && e[0]) ? atoi(e) : 2;
+         const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
+         ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
+      }
+      int m = gmem ? ccu_gmem_mode : ccu_mode;
+      if (m > 0) {
+         reg.value = (reg.value & ~(3u << 2)) | ((uint32_t)(m & 3) << 2);
+      }
+      tu_cs_emit_write_reg(cs, REG_A6XX_RB_CCU_CNTL, reg.value);
    }
 }
 
@@ -1412,6 +1424,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
       return true;
    }
 
+   static int nobin_small = -1;
+   if (nobin_small < 0) {
+      const char *e = getenv("TU_NOBIN_SMALL");
+      nobin_small = (e && e[0]) ? atoi(e) : 0;
+   }
+   if (nobin_small > 0 && (int)cmd->state.rp.drawcall_count <= nobin_small)
+      return false;
+
    return vsc->binning_possible && vsc->binning_useful;
 }
 
@@ -1486,6 +1506,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
       cmd->state.rp.force_render_mode_reason =
          "Too many tiles and HW binning is not possible";
       return true;
+   }
+
+   static int sel_gmem = -1;
+   if (sel_gmem < 0) {
+      const char *e = getenv("TU_SELECTIVE_GMEM");
+      sel_gmem = (e && e[0]) ? atoi(e) : 0;
+   }
+   if (sel_gmem > 0) {
+      uint32_t draws = cmd->state.rp.drawcall_count;
+      uint32_t w = cmd->state.framebuffer->width;
+      uint32_t h = cmd->state.framebuffer->height;
+      bool has_color = cmd->state.pass->subpasses[0].color_count > 0;
+      uint32_t atts = cmd->state.pass->attachment_count;
+      bool use_gmem = false;
+      if (sel_gmem == 1) {
+         use_gmem = (draws >= 3 && draws <= 150 && w >= 1280 && has_color);
+      } else if (sel_gmem == 2) {
+         use_gmem = (draws <= 150 && has_color &&
+                     ((draws >= 3 && w >= 1280) ||
+                      (draws <= 2 && ((w == 1280 && h == 720) || (w >= 1280 && atts >= 2)))));
+      } else if (sel_gmem == 3) {
+         use_gmem = (draws <= 150 && w >= 640 && has_color);
+      }
+      cmd->state.rp.force_render_mode_reason = use_gmem ? "TU_SELECTIVE_GMEM" : "TU_SELECTIVE_SYSMEM";
+      return !use_gmem;
    }
 
    tu_autotune::render_mode optimal_mode =
@@ -2325,6 +2370,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
       if (CHIP == A7XX) {
          tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
          tu_cond_exec_end(cs);
+      }
+      if (CHIP == A6XX && dev->physical_device->dev_id.gpu_id == 690 &&
+          debug_get_bool_option("TU_A690_RB_8E09", true)) {
+         tu_cs_emit_write_reg(cs, 0x8e09, 0x00000004u);
+         tu_cs_emit_write_reg(cs, 0x0e11, 0x00000000u);
       }
    }
 
@@ -6598,6 +6648,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          cmd->state.tile_render_pass_count +=
             secondary->state.tile_render_pass_count;
          cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
+         cmd->state.in_compute_mode = false;
 
          switch (secondary->state.suspend_resume) {
          case SR_NONE:
@@ -7179,6 +7230,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
    cmd->state.pass = pass;
    cmd->state.subpass = pass->subpasses;
    cmd->state.framebuffer = fb;
+   cmd->state.in_compute_mode = false;
    tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                       pRenderPassBegin->pNext);
    cmd->state.fdm_per_layer = pass->has_layered_fdm;
@@ -7311,6 +7363,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->state.pass = &cmd->dynamic_pass;
    cmd->state.subpass = &cmd->dynamic_subpasses[0];
    cmd->state.framebuffer = &cmd->dynamic_framebuffer;
+   cmd->state.in_compute_mode = false;
    tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                       pRenderingInfo->pNext);
    cmd->state.fdm_per_layer =
@@ -7639,6 +7692,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
     * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
     * so if they become active again, we reuse its old state.
     */
+   static int keep_lrz_subpass = -1;
+   if (keep_lrz_subpass < 0)
+      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", true) ? 1 : 0;
+
+   if (keep_lrz_subpass == 1 &&
+       cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
+      uint32_t new_a = new_subpass->depth_stencil_attachment.attachment;
+      if (new_a == VK_ATTACHMENT_UNUSED ||
+          (cmd->state.attachments &&
+           cmd->state.lrz.valid &&
+           cmd->state.lrz.image_view == cmd->state.attachments[new_a])) {
+         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+         return;
+      }
+   }
+
    if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
       tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
    }
@@ -9842,7 +9911,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
 
-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+   static int dedup_compute_marker = -1;
+   if (dedup_compute_marker < 0) {
+      const char *e = getenv("TU_DEDUP_COMPUTE_MARKER");
+      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+   }
+   if (!dedup_compute_marker || !cmd->state.in_compute_mode) {
+      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+      cmd->state.in_compute_mode = true;
+   }
 
    const uint16_t *local_size = shader->variant->local_size;
    const uint32_t *num_groups = info->blocks;
@@ -9961,8 +10038,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
                                                       .localsizez = last_local_size[2] - 1));
       }
    } else {
+      static int cs_dim_auto = -1;
+      if (cs_dim_auto < 0) {
+         const char *e = getenv("TU_CS_DIM_AUTO");
+         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+      }
+      uint32_t kdim = 3;
+      if (cs_dim_auto) {
+         if (num_groups[2] > 1 || local_size[2] > 1) kdim = 3;
+         else if (num_groups[1] > 1 || local_size[1] > 1) kdim = 2;
+         else kdim = 1;
+      }
       tu_cs_emit_regs(cs,
-                      SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                      SP_CS_NDRANGE_0(CHIP, .kerneldim = kdim,
                                               .localsizex = local_size[0] - 1,
                                               .localsizey = local_size[1] - 1,
                                               .localsizez = local_size[2] - 1),
