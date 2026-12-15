@@ -1,0 +1,12 @@
+[binaries]
+c = 'D:/turnip-8cx/tools/llvm-mingw-20261202-ucrt-aarch64/bin/x86_64-w64-mingw32-clang.exe'
+cpp = 'D:/turnip-8cx/tools/llvm-mingw-20261202-ucrt-aarch64/bin/x86_64-w64-mingw32-clang++.exe'
+ar = 'D:/turnip-8cx/tools/llvm-mingw-20261202-ucrt-aarch64/bin/x86_64-w64-mingw32-ar.exe'
+strip = 'D:/turnip-8cx/tools/llvm-mingw-20261202-ucrt-aarch64/bin/x86_64-w64-mingw32-strip.exe'
+windres = 'D:/turnip-8cx/tools/llvm-mingw-20261202-ucrt-aarch64/bin/x86_64-w64-mingw32-windres.exe'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'

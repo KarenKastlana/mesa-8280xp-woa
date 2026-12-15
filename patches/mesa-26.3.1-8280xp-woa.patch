@@ -1,0 +1,4006 @@
+﻿diff --git a/src/compiler/isaspec/isaspec_decode_impl.c b/src/compiler/isaspec/isaspec_decode_impl.c
+index 77baf02..8125770 100644
+--- a/src/compiler/isaspec/isaspec_decode_impl.c
++++ b/src/compiler/isaspec/isaspec_decode_impl.c
+@@ -40,6 +40,8 @@
+ #include "util/ralloc.h"
+ #include "util/u_debug.h"
+ #include "util/u_math.h"
++#include "util/u_string.h"
++#include "util/strndup.h"
+ 
+ #include "isa.h"
+ 
+diff --git a/src/freedreno/common/freedreno_dev_info.c b/src/freedreno/common/freedreno_dev_info.c
+index 271eebc..03e30eb 100644
+--- a/src/freedreno/common/freedreno_dev_info.c
++++ b/src/freedreno/common/freedreno_dev_info.c
+@@ -6,6 +6,7 @@
+ 
+ #include "freedreno_dev_info.h"
+ #include "util/macros.h"
++#include "util/u_string.h"
+ 
+ /**
+  * Table entry for a single GPU version
+diff --git a/src/freedreno/common/freedreno_rd_output.c b/src/freedreno/common/freedreno_rd_output.c
+index 70c1963..3d55475 100644
+--- a/src/freedreno/common/freedreno_rd_output.c
++++ b/src/freedreno/common/freedreno_rd_output.c
+@@ -13,13 +13,20 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#ifdef _WIN32
++#include <io.h>
++#include <process.h>
++#define ftruncate _chsize
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include "c11/threads.h"
+ #include "util/detect_os.h"
+ #include "util/log.h"
+ #include "util/u_atomic.h"
+ #include "util/u_debug.h"
++#include "util/u_string.h"
+ 
+ static const struct debug_control fd_rd_dump_options[] = {
+    { "enable", FD_RD_DUMP_ENABLE },
+diff --git a/src/freedreno/common/freedreno_rd_output.h b/src/freedreno/common/freedreno_rd_output.h
+index 05c86c5..6e7474a 100644
+--- a/src/freedreno/common/freedreno_rd_output.h
++++ b/src/freedreno/common/freedreno_rd_output.h
+@@ -12,6 +12,11 @@
+ 
+ #include "redump.h"
+ #include "util/u_dynarray.h"
++#ifdef _WIN32
++#ifndef PATH_MAX
++#define PATH_MAX 4096
++#endif
++#endif
+ 
+ #ifdef __cplusplus
+ extern "C" {
+diff --git a/src/freedreno/common/redump.h b/src/freedreno/common/redump.h
+index 68aa688..da6b9ec 100644
+--- a/src/freedreno/common/redump.h
++++ b/src/freedreno/common/redump.h
+@@ -6,7 +6,11 @@
+ #ifndef REDUMP_H_
+ #define REDUMP_H_
+ 
++#ifdef _WIN32
++#include <io.h>
++#else
+ #include <unistd.h>
++#endif
+ 
+ enum rd_sect_type {
+    RD_NONE,
+diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
+index 92a39b5..6e819f4 100644
+--- a/src/freedreno/ir3/instr-a3xx.h
++++ b/src/freedreno/ir3/instr-a3xx.h
+@@ -15,7 +15,11 @@
+ 
+ /* clang-format off */
+ void ir3_assert_handler(const char *expr, const char *file, int line,
+-                        const char *func) __attribute__((weak)) __attribute__((__noreturn__));
++                        const char *func)
++#ifndef _WIN32
++   __attribute__((weak))
++#endif
++   __attribute__((__noreturn__));
+ /* clang-format on */
+ 
+ /* A wrapper for assert() that allows overriding handling of a failed
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 3c7c5f5..2587982 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -230,7 +230,12 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+        * correlated with dynamic branching).  For fp16 apps, the increased ALU
+        * rate made it worth it regardless.
+        */
+-      if (!v->ir || uses_significant_16bit_alu(v)) {
++      static int force_t128 = -1;
++      if (force_t128 < 0) {
++         const char *e = getenv("TU_FORCE_THREAD128");
++         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++      }
++      if (!v->ir || force_t128 == 1 || uses_significant_16bit_alu(v)) {
+          /* Check that doubling the threadsize wouldn't exceed the regfile size */
+          return regs_count * 2 <= compiler->reg_size_vec4;
+       } else {
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+index 2355e28..15dea5a 100644
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -493,7 +493,7 @@ struct ir3_instruction {
+          unsigned d    : 3; /* for ldc, component offset */
+          bool typed    : 1;
+          unsigned base : 3;
+-         ir3_shfl_mode shfl_mode : 3;
++         ir3_shfl_mode shfl_mode;
+       } cat6;
+       struct {
+          unsigned w : 1; /* write */
+diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
+index 4de5af5..e716ac7 100644
+--- a/src/freedreno/ir3/ir3_disk_cache.cpp
++++ b/src/freedreno/ir3/ir3_disk_cache.cpp
+@@ -35,18 +35,11 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+       return;
+ 
+    const char *renderer = fd_dev_name(compiler->dev_id);
+-   const struct build_id_note *note =
+-      build_id_find_nhdr_for_addr((const void *)ir3_disk_cache_init);
+-   unsigned build_id_len = build_id_length(note);
+-   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+-
+-   const uint8_t *id_sha1 = build_id_data(note);
+-   assert(id_sha1);
+-
+    blake3_hasher ctx;
+    uint8_t blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_init(&ctx);
+-   _mesa_blake3_update(&ctx, id_sha1, build_id_len);
++   if (!disk_cache_get_function_identifier((void *)ir3_disk_cache_init, &ctx))
++      return;
+    _mesa_blake3_update(&ctx, &compiler->options.uche_trap_base,
+                      sizeof(compiler->options.uche_trap_base));
+    _mesa_blake3_final(&ctx, blake3);
+diff --git a/src/freedreno/ir3/ir3_lexer.l b/src/freedreno/ir3/ir3_lexer.l
+index 2aef2f5..be7b718 100644
+--- a/src/freedreno/ir3/ir3_lexer.l
++++ b/src/freedreno/ir3/ir3_lexer.l
+@@ -41,6 +41,33 @@ size_t input_buffer_len = 256;
+  * Return up to max_size chars from the current input_buffer.  Reads a new
+  * line into the input_buffer if it is currently empty.
+  */
++#ifdef _WIN32
++static int ir3_getline(char **lineptr, size_t *n, FILE *stream)
++{
++  if (!*lineptr || *n == 0) {
++    *n = 256;
++    *lineptr = malloc(*n);
++    if (!*lineptr) return -1;
++  }
++  size_t pos = 0;
++  int c;
++  while ((c = fgetc(stream)) != EOF) {
++    if (pos + 2 > *n) {
++      *n *= 2;
++      char *nb = realloc(*lineptr, *n);
++      if (!nb) return -1;
++      *lineptr = nb;
++    }
++    (*lineptr)[pos++] = (char)c;
++    if (c == '\n') break;
++  }
++  if (pos == 0 && c == EOF) return -1;
++  (*lineptr)[pos] = '\0';
++  return (int)pos;
++}
++#define getline ir3_getline
++#endif
++
+ static size_t yy_input(char *buf, size_t max_size)
+ {
+   if (!input_buffer)
+diff --git a/src/freedreno/ir3/ir3_parser_support.c b/src/freedreno/ir3/ir3_parser_support.c
+index 79cc989..a218f61 100644
+--- a/src/freedreno/ir3/ir3_parser_support.c
++++ b/src/freedreno/ir3/ir3_parser_support.c
+@@ -7,6 +7,7 @@
+ 
+ #include "util/half_float.h"
+ #include "util/u_math.h"
++#include "util/simple_mtx.h"
+ 
+ #include "ir3/instr-a3xx.h"
+ #include "ir3/ir3.h"
+@@ -29,7 +30,7 @@
+ #define IR3_REG_ABS    IR3_REG_FABS
+ #define IR3_REG_NEGATE IR3_REG_FNEG
+ 
+-static pthread_mutex_t ir3_parse_mtx = PTHREAD_MUTEX_INITIALIZER;
++static simple_mtx_t ir3_parse_mtx = SIMPLE_MTX_INITIALIZER;
+ 
+ static struct ir3_kernel_info *info;
+ static struct ir3_shader_variant *variant;
+@@ -342,7 +343,7 @@ yyerror(const char *error)
+ struct ir3 *
+ ir3_parse(struct ir3_shader_variant *v, struct ir3_kernel_info *k, FILE *f)
+ {
+-   pthread_mutex_lock(&ir3_parse_mtx);
++   simple_mtx_lock(&ir3_parse_mtx);
+ 
+    ir3_yyset_lineno(1);
+    ir3_yyset_input(f);
+@@ -363,6 +364,6 @@ ir3_parse(struct ir3_shader_variant *v, struct ir3_kernel_info *k, FILE *f)
+    ralloc_free(ir3_parser_dead_ctx);
+ 
+    struct ir3 *ir = variant->ir;
+-   pthread_mutex_unlock(&ir3_parse_mtx);
++   simple_mtx_unlock(&ir3_parse_mtx);
+    return ir;
+ }
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index a317656..2c60177 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -305,6 +305,9 @@ static char *
+ disasm_collect(struct ir3_shader_variant *v, uint8_t *mismatch_array,
+                uint32_t *binary_data, uint32_t binary_size)
+ {
++#ifdef _WIN32
++   return NULL;
++#else
+    char *stream_data = NULL;
+    size_t stream_size = 0;
+    FILE *stream = open_memstream(&stream_data, &stream_size);
+@@ -327,6 +330,7 @@ disasm_collect(struct ir3_shader_variant *v, uint8_t *mismatch_array,
+ 
+    fclose(stream);
+    return stream_data;
++#endif
+ }
+ 
+ static uint32_t
+@@ -404,6 +408,9 @@ alloc_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+ static struct ir3_shader_variant *
+ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v)
+ {
++#ifdef _WIN32
++   return NULL;
++#else
+    struct ir3_shader_variant *rt_v = alloc_variant(shader, &v->key, NULL, NULL);
+    if (!rt_v)
+       return NULL;
+@@ -446,6 +453,7 @@ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v
+ fail:
+    ralloc_free(rt_v);
+    return NULL;
++#endif
+ }
+ 
+ static void
+@@ -471,6 +479,7 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
+          ir3_shader_override_path && try_override_shader_variant(v, v->blake3_str);
+ 
+       if (v->disasm_info.write_disasm || dbg_enabled || shader_overridden) {
++#ifndef _WIN32
+          char *stream_data = NULL;
+          size_t stream_size = 0;
+          FILE *stream = open_memstream(&stream_data, &stream_size);
+@@ -493,6 +502,19 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
+          }
+ 
+          free(stream_data);
++#else
++         if (dbg_enabled) {
++            const char *fpath = getenv("TU_DUMP_SHADER_FILE");
++            FILE *fout = (fpath && fpath[0]) ? fopen(fpath, "a") : stderr;
++            if (!fout) fout = stderr;
++            fprintf(fout, "Native code for %s shader %s blake3=%s:\n",
++                    ir3_shader_stage(v), v->name ? v->name : "", v->blake3_str);
++            ir3_shader_disasm(v, v->bin, fout);
++            fflush(fout);
++            if (fout != stderr)
++               fclose(fout);
++         }
++#endif
+       }
+    }
+ }
+@@ -1211,14 +1233,16 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
+ 
+    dump_const_state(so, out);
+ 
+-   foreach_input_n (instr, i, ir) {
+-      reg = instr->dsts[0];
+-      regid = reg->num;
+-      fprintf(out, "@in(%sr%d.%c)\tin%d",
+-              (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
+-              "xyzw"[regid & 0x3], i);
+-      fprintf(out, " (wrmask=0x%x)", reg->wrmask);
+-      fprintf(out, "\n");
++   if (ir) {
++      foreach_input_n (instr, i, ir) {
++         reg = instr->dsts[0];
++         regid = reg->num;
++         fprintf(out, "@in(%sr%d.%c)\tin%d",
++                 (reg->flags & IR3_REG_HALF) ? "h" : "", (regid >> 2),
++                 "xyzw"[regid & 0x3], i);
++         fprintf(out, " (wrmask=0x%x)", reg->wrmask);
++         fprintf(out, "\n");
++      }
+    }
+ 
+    /* print pre-dispatch texture fetches: */
+@@ -1247,7 +1271,7 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
+ 
+    ir3_isa_disasm(bin, so->info.sizedwords * 4, out,
+                   &(struct isa_decode_options){
+-                     .gpu_id = ir->compiler->gen * 100,
++                     .gpu_id = (ir ? ir->compiler : so->compiler)->gen * 100,
+                      .show_errors = true,
+                      .branch_labels = true,
+                      .no_match_cb = print_raw,
+@@ -1362,6 +1386,18 @@ ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
+    fprintf(out, "\n");
+ }
+ 
++void
++ir3_dump_raw_isa(uint32_t *bin, uint32_t sizedwords, FILE *out, unsigned gpu_id)
++{
++   struct isa_decode_options opts = {
++      .gpu_id = gpu_id,
++      .show_errors = true,
++      .branch_labels = true,
++      .no_match_cb = print_raw,
++   };
++   ir3_isa_disasm(bin, sizedwords * 4, out, &opts);
++}
++
+ void
+ ir3_shader_disasm(struct ir3_shader_variant *so, uint32_t *bin, FILE *out)
+ {
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 70bdda3..1294737 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -957,7 +957,7 @@ struct ir3_shader_variant {
+ 
+          /** The number of vertices in the TCS output patch. */
+          uint8_t tcs_vertices_out;
+-         enum gl_tess_spacing spacing:2; /*gl_tess_spacing*/
++         enum gl_tess_spacing spacing;
+ 
+          /** Is the vertex order counterclockwise? */
+          bool ccw:1;
+@@ -1247,6 +1247,7 @@ struct ir3_shader *
+ ir3_shader_passthrough_tcs(struct ir3_shader *vs, unsigned patch_vertices);
+ void ir3_shader_destroy(struct ir3_shader *shader);
+ void ir3_shader_disasm(struct ir3_shader_variant *so, uint32_t *bin, FILE *out);
++void ir3_dump_raw_isa(uint32_t *bin, uint32_t sizedwords, FILE *out, unsigned gpu_id);
+ void ir3_shader_disasm_options(struct ir3_shader_variant *so, uint32_t *bin,
+                                struct ir3_disasm_options *options);
+ uint64_t ir3_shader_outputs(const struct ir3_shader *so);
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 714b103..3d64cc3 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -796,6 +796,7 @@ r2d_teardown(struct tu_cmd_buffer *cmd,
+ static void
+ r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   cmd->state.in_compute_mode = false;
+    if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579)) {
+       tu_cs_emit_wfi(cs);
+       cs->rmw(A6XX_RB_DBG_ECO_CNTL(), {
+@@ -2006,6 +2007,7 @@ r3d_setup(struct tu_cmd_buffer *cmd,
+ static void
+ r3d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   cmd->state.in_compute_mode = false;
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+    tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
+                   CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+@@ -2017,6 +2019,7 @@ r3d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ static void
+ r3d_run_vis(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   cmd->state.in_compute_mode = false;
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+    tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
+                   CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+@@ -2028,6 +2031,7 @@ r3d_run_vis(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ static void
+ r3d_run_multi(struct tu_cmd_buffer *cmd, struct tu_cs *cs, unsigned count)
+ {
++   cmd->state.in_compute_mode = false;
+    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+    tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
+                   CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+@@ -3862,15 +3866,22 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+       uint32_t src_x = (src_va & 63) / block_size;
+       uint32_t dst_x = (dst_va & 63) / block_size;
+       uint32_t width = MIN2(MIN2(blocks, 0x4000 - src_x), 0x4000 - dst_x);
++      uint32_t height = 1;
++      uint32_t pitch = 0;
++      if (!src_x && !dst_x && blocks >= 8192) {
++         width = 4096;
++         height = MIN2(blocks / width, 0x4000);
++         pitch = width * block_size;
++      }
+ 
+-      ops->src_buffer(cmd, cs, format, src_va & ~63, 0, src_x + width, 1, format);
+-      ops->dst_buffer(     cs, format, dst_va & ~63, 0, format);
+-      ops->coords(cmd, cs, (VkOffset2D) {dst_x}, (VkOffset2D) {src_x}, (VkExtent2D) {width, 1});
++      ops->src_buffer(cmd, cs, format, src_va & ~63, pitch, src_x + width, height, format);
++      ops->dst_buffer(     cs, format, dst_va & ~63, pitch, format);
++      ops->coords(cmd, cs, (VkOffset2D) {dst_x}, (VkOffset2D) {src_x}, (VkExtent2D) {width, height});
+       ops->run(cmd, cs);
+ 
+-      src_va += width * block_size;
+-      dst_va += width * block_size;
+-      blocks -= width;
++      src_va += uint64_t(width) * height * block_size;
++      dst_va += uint64_t(width) * height * block_size;
++      blocks -= uint64_t(width) * height;
+    }
+ 
+    ops->teardown(cmd, cs);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index b90e4e6..e924999 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -727,7 +727,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+          .color_offset = color_offset
+       ));
+    } else if (CHIP == A6XX) {
+-      tu_cs_emit_regs(cs, RB_CCU_CNTL(CHIP,
++      auto reg = RB_CCU_CNTL(CHIP,
+          .gmem_fast_clear_disable =
+             !dev->physical_device->info->props.has_gmem_fast_clear,
+          .concurrent_resolve =
+@@ -738,7 +738,19 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+          .depth_offset = depth_offset,
+          .color_cache_size = color_cache_size,
+          .color_offset = color_offset
+-      ));
++      );
++      static int ccu_mode = -1, ccu_gmem_mode = -1;
++      if (ccu_mode < 0) {
++         const char *e = getenv("TU_CCU_CONCURRENT");
++         ccu_mode = (e && e[0]) ? atoi(e) : 2;
++         const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
++         ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
++      }
++      int m = gmem ? ccu_gmem_mode : ccu_mode;
++      if (m > 0) {
++         reg.value = (reg.value & ~(3u << 2)) | ((uint32_t)(m & 3) << 2);
++      }
++      tu_cs_emit_write_reg(cs, REG_A6XX_RB_CCU_CNTL, reg.value);
+    }
+ }
+ 
+@@ -1412,6 +1424,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+       return true;
+    }
+ 
++   static int nobin_small = -1;
++   if (nobin_small < 0) {
++      const char *e = getenv("TU_NOBIN_SMALL");
++      nobin_small = (e && e[0]) ? atoi(e) : 0;
++   }
++   if (nobin_small > 0 && (int)cmd->state.rp.drawcall_count <= nobin_small)
++      return false;
++
+    return vsc->binning_possible && vsc->binning_useful;
+ }
+ 
+@@ -1488,6 +1508,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   static int sel_gmem = -1;
++   if (sel_gmem < 0) {
++      const char *e = getenv("TU_SELECTIVE_GMEM");
++      sel_gmem = (e && e[0]) ? atoi(e) : 0;
++   }
++   if (sel_gmem > 0) {
++      uint32_t draws = cmd->state.rp.drawcall_count;
++      uint32_t w = cmd->state.framebuffer->width;
++      uint32_t h = cmd->state.framebuffer->height;
++      bool has_color = cmd->state.pass->subpasses[0].color_count > 0;
++      uint32_t atts = cmd->state.pass->attachment_count;
++      bool use_gmem = false;
++      if (sel_gmem == 1) {
++         use_gmem = (draws >= 3 && draws <= 150 && w >= 1280 && has_color);
++      } else if (sel_gmem == 2) {
++         use_gmem = (draws <= 150 && has_color &&
++                     ((draws >= 3 && w >= 1280) ||
++                      (draws <= 2 && ((w == 1280 && h == 720) || (w >= 1280 && atts >= 2)))));
++      } else if (sel_gmem == 3) {
++         use_gmem = (draws <= 150 && w >= 640 && has_color);
++      }
++      cmd->state.rp.force_render_mode_reason = use_gmem ? "TU_SELECTIVE_GMEM" : "TU_SELECTIVE_SYSMEM";
++      return !use_gmem;
++   }
++
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+ 
+@@ -2326,6 +2371,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+          tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
+          tu_cond_exec_end(cs);
+       }
++      if (CHIP == A6XX && dev->physical_device->dev_id.gpu_id == 690 &&
++          debug_get_bool_option("TU_A690_RB_8E09", true)) {
++         tu_cs_emit_write_reg(cs, 0x8e09, 0x00000004u);
++         tu_cs_emit_write_reg(cs, 0x0e11, 0x00000000u);
++      }
+    }
+ 
+    if (CHIP == A7XX) {
+@@ -6598,6 +6648,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+          cmd->state.tile_render_pass_count +=
+             secondary->state.tile_render_pass_count;
+          cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
++         cmd->state.in_compute_mode = false;
+ 
+          switch (secondary->state.suspend_resume) {
+          case SR_NONE:
+@@ -7179,6 +7230,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+    cmd->state.pass = pass;
+    cmd->state.subpass = pass->subpasses;
+    cmd->state.framebuffer = fb;
++   cmd->state.in_compute_mode = false;
+    tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
+                       pRenderPassBegin->pNext);
+    cmd->state.fdm_per_layer = pass->has_layered_fdm;
+@@ -7311,6 +7363,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    cmd->state.pass = &cmd->dynamic_pass;
+    cmd->state.subpass = &cmd->dynamic_subpasses[0];
+    cmd->state.framebuffer = &cmd->dynamic_framebuffer;
++   cmd->state.in_compute_mode = false;
+    tu_set_render_area(cmd, &pRenderingInfo->renderArea,
+                       pRenderingInfo->pNext);
+    cmd->state.fdm_per_layer =
+@@ -7639,6 +7692,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+     * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
+     * so if they become active again, we reuse its old state.
+     */
++   static int keep_lrz_subpass = -1;
++   if (keep_lrz_subpass < 0)
++      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", true) ? 1 : 0;
++
++   if (keep_lrz_subpass == 1 &&
++       cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
++      uint32_t new_a = new_subpass->depth_stencil_attachment.attachment;
++      if (new_a == VK_ATTACHMENT_UNUSED ||
++          (cmd->state.attachments &&
++           cmd->state.lrz.valid &&
++           cmd->state.lrz.image_view == cmd->state.attachments[new_a])) {
++         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
++         return;
++      }
++   }
++
+    if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
+       tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
+    }
+@@ -9842,7 +9911,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+    cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+ 
+-   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++   static int dedup_compute_marker = -1;
++   if (dedup_compute_marker < 0) {
++      const char *e = getenv("TU_DEDUP_COMPUTE_MARKER");
++      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++   }
++   if (!dedup_compute_marker || !cmd->state.in_compute_mode) {
++      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
++      cmd->state.in_compute_mode = true;
++   }
+ 
+    const uint16_t *local_size = shader->variant->local_size;
+    const uint32_t *num_groups = info->blocks;
+@@ -9961,8 +10038,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+                                                       .localsizez = last_local_size[2] - 1));
+       }
+    } else {
++      static int cs_dim_auto = -1;
++      if (cs_dim_auto < 0) {
++         const char *e = getenv("TU_CS_DIM_AUTO");
++         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++      }
++      uint32_t kdim = 3;
++      if (cs_dim_auto) {
++         if (num_groups[2] > 1 || local_size[2] > 1) kdim = 3;
++         else if (num_groups[1] > 1 || local_size[1] > 1) kdim = 2;
++         else kdim = 1;
++      }
+       tu_cs_emit_regs(cs,
+-                      SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
++                      SP_CS_NDRANGE_0(CHIP, .kerneldim = kdim,
+                                               .localsizex = local_size[0] - 1,
+                                               .localsizey = local_size[1] - 1,
+                                               .localsizez = local_size[2] - 1),
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 14c38d7..4520942 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -679,6 +679,7 @@ struct tu_cmd_state
+ 
+    unsigned tile_render_pass_count;
+    bool renderpass_cb_disabled;
++   bool in_compute_mode;
+ };
+ 
+ struct tu_vis_stream_patchpoint {
+diff --git a/src/freedreno/vulkan/tu_common.h b/src/freedreno/vulkan/tu_common.h
+index dfa46d8..7efa6cb 100644
+--- a/src/freedreno/vulkan/tu_common.h
++++ b/src/freedreno/vulkan/tu_common.h
+@@ -11,7 +11,9 @@
+ #define TU_COMMON_H
+ 
+ #include <assert.h>
++#ifndef _MSC_VER
+ #include <pthread.h>
++#endif
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -36,6 +38,23 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include "c11/threads.h"
++#ifdef _MSC_VER
++typedef mtx_t pthread_mutex_t;
++typedef cnd_t pthread_cond_t;
++typedef int pthread_condattr_t;
++static inline int pthread_mutex_init(pthread_mutex_t *m, const void *attr) { (void)attr; return mtx_init(m, mtx_plain) == thrd_success ? 0 : -1; }
++static inline int pthread_mutex_destroy(pthread_mutex_t *m) { mtx_destroy(m); return 0; }
++static inline int pthread_mutex_lock(pthread_mutex_t *m) { return mtx_lock(m) == thrd_success ? 0 : -1; }
++static inline int pthread_mutex_unlock(pthread_mutex_t *m) { return mtx_unlock(m) == thrd_success ? 0 : -1; }
++static inline int pthread_condattr_init(pthread_condattr_t *a) { *a = 0; return 0; }
++static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
++static inline int pthread_cond_init(pthread_cond_t *c, const pthread_condattr_t *a) { (void)a; return cnd_init(c) == thrd_success ? 0 : -1; }
++static inline int pthread_cond_destroy(pthread_cond_t *c) { cnd_destroy(c); return 0; }
++static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { return cnd_wait(c, m) == thrd_success ? 0 : -1; }
++static inline int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts) { return cnd_timedwait(c, m, ts) == thrd_success ? 0 : -1; }
++static inline int pthread_cond_broadcast(pthread_cond_t *c) { return cnd_broadcast(c) == thrd_success ? 0 : -1; }
++static inline int pthread_cond_signal(pthread_cond_t *c) { return cnd_signal(c) == thrd_success ? 0 : -1; }
++#endif
+ #include "util/bitscan.h"
+ #include "util/detect_os.h"
+ #include "util/list.h"
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 2819821..cd57c0d 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -125,6 +125,21 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
+    _mesa_blake3_update(&ctx, &device->compiler_options,
+                        sizeof(device->compiler_options));
++   {
++      const char *ep_ps = getenv("TU_EARLY_PREAMBLE_PS");
++      const char *ep_all = getenv("TU_EARLY_PREAMBLE");
++      const char *t128 = getenv("TU_FORCE_THREAD128");
++      const char *csdim = getenv("TU_CS_DIM_AUTO");
++      bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
++      bool t128_on = !t128 || !t128[0] || atoi(t128) != 0;
++      bool csdim_on = !csdim || !csdim[0] || atoi(csdim) != 0;
++      uint32_t tune_bits =
++         (device->dev_info.props.has_early_preamble ? 1u : 0u) |
++         (ep_ps_on ? 2u : 0u) |
++         (t128_on ? 4u : 0u) |
++         (csdim_on ? 8u : 0u);
++      _mesa_blake3_update(&ctx, &tune_bits, sizeof(tune_bits));
++   }
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+@@ -161,6 +176,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface                 = true,
+ #endif
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   .KHR_win32_surface                   = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    .KHR_xcb_surface                     = true,
+ #endif
+@@ -268,7 +286,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
+       .KHR_pipeline_executable_properties = true,
+       .KHR_pipeline_library = true,
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
+       .KHR_present_id = true,
+       .KHR_present_id2 = true,
+       .KHR_present_wait = true,
+@@ -648,7 +666,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* VK_KHR_pipeline_executable_properties */
+    features->pipelineExecutableInfo = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
+    /* VK_KHR_present_id */
+    features->presentId = true;
+ 
+@@ -897,11 +915,13 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* VK_KHR_swapchain_maintenance1 */
+    features->swapchainMaintenance1 = true;
+ 
++#ifndef _WIN32
+    /* VK_KHR_present_id2 */
+    features->presentId2 = true;
+ 
+    /* VK_KHR_present_wait2 */
+    features->presentWait2 = true;
++#endif
+ #endif
+ 
+    /* VK_EXT_texel_buffer_alignment */
+@@ -971,9 +991,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
+ {
+    memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
+    memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
+-   memset(p->deviceLUID, 0, VK_LUID_SIZE);
+-   p->deviceNodeMask = 0;
+-   p->deviceLUIDValid = false;
++   if (pdevice->has_device_luid) {
++      memcpy(p->deviceLUID, pdevice->device_luid, VK_LUID_SIZE);
++      p->deviceNodeMask = 1;
++      p->deviceLUIDValid = true;
++   } else {
++      memset(p->deviceLUID, 0, VK_LUID_SIZE);
++      p->deviceNodeMask = 0;
++      p->deviceLUIDValid = false;
++   }
+ 
+    p->subgroupSize = tu_subgroup_size(pdevice);
+    p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+@@ -1744,6 +1770,48 @@ tu_physical_device_init(struct tu_physical_device *device,
+    case 7:
+    case 8: {
+       device->dev_info = info;
++      if (device->dev_id.gpu_id == 690) {
++         if (debug_get_bool_option("TU_A690_NATIVE_REGS", true)) {
++            for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
++               if (!device->dev_info.magic_raw[i].reg)
++                  break;
++               switch (device->dev_info.magic_raw[i].reg) {
++               case 0xAE00: /* SP_DBG_ECO_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x00200000u;
++                  break;
++               case 0xB600: /* TPL1_DBG_ECO_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x05008000u;
++                  break;
++               case 0x9600: /* VPC_DBG_ECO_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x02000000u;
++                  break;
++               case 0x8E04: /* RB_DBG_ECO_CNTL */
++                  if (debug_get_bool_option("TU_A690_RB_8E04_18", true))
++                     device->dev_info.magic_raw[i].value = 0x00180000u;
++                  break;
++               case 0x9804: /* PC_MODE_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x0000001fu;
++                  break;
++               case 0x9805: /* PC_POWER_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x00000007u;
++                  break;
++               case 0xBE04: /* HLSQ_DBG_ECO_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x00000000u;
++                  break;
++               case 0x8E01: /* RB_RBP_CNTL */
++                  device->dev_info.magic_raw[i].value = 0x00000000u;
++                  break;
++               }
++            }
++         }
++         if (debug_get_bool_option("TU_EARLY_PREAMBLE", false) ||
++             debug_get_bool_option("TU_EARLY_PREAMBLE_PS", false))
++            device->dev_info.props.has_early_preamble = true;
++         if (debug_get_bool_option("TU_DS_UBWC", true))
++            device->dev_info.props.broken_ds_ubwc_quirk = false;
++         if (debug_get_bool_option("TU_FIBERS_4X", true))
++            device->dev_info.fibers_per_sp = 128 * 4 * 16;
++      }
+       device->info = &device->dev_info;
+ 
+       device->usable_gmem_size_gmem =
+@@ -1773,7 +1841,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+       goto fail_free_name;
+    }
+ 
+-   device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
++   device->expose_double_threadsize =
++      info.props.supports_double_threadsize &&
++      !instance->drirc.misc.restrict_subgroup_size_64 &&
++      !debug_get_bool_option("TU_RESTRICT_SUBGROUP_64", false);
+ 
+    device->level1_dcache_size = util_cache_granularity();
+    device->has_cached_non_coherent_memory =
+@@ -1924,7 +1995,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
+    tu_wsi_finish(device);
+ #endif
+ 
+-   close(device->local_fd);
++   if (device->local_fd != -1)
++      close(device->local_fd);
+    if (device->master_fd != -1)
+       close(device->master_fd);
+ 
+@@ -3049,7 +3121,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+     * is set, we pre-allocate a large VSC space so that performance testing can
+     * get real data for GMEM without having to loop frames too many times.
+     */
+-   if (TU_DEBUG(GMEM_WARMUP)) {
++   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", true)) {
+       device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
+       device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
+    } else {
+@@ -3074,12 +3146,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    }
+ 
+    tu_bo_suballocator_init(&device->event_suballoc, device,
+-      getpagesize(), TU_BO_ALLOC_INTERNAL_RESOURCE,
++      os_page_size, TU_BO_ALLOC_INTERNAL_RESOURCE,
+       "event_suballoc");
+ 
+    tu_bo_suballocator_init(
+       &device->vis_stream_suballocator, device,
+-      getpagesize(),
++      os_page_size,
+       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
+                                           TU_BO_ALLOC_ALLOW_DUMP),
+       "vis_stream_suballoc");
+@@ -3221,6 +3293,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                                  "pthread condattr init");
+       goto fail_timeline_cond;
+    }
++#ifndef _WIN32
+    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3228,6 +3301,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                                  "pthread condattr clock setup");
+       goto fail_timeline_cond;
+    }
++#endif
+    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3989,14 +4063,16 @@ sync_cache(VkDevice _device,
+ {
+    VK_FROM_HANDLE(tu_device, device, _device);
+ 
+-   if (!device->physical_device->has_cached_non_coherent_memory) {
+-      tu_finishme(
+-         "data cache clean and invalidation are unsupported on this arch!");
+-      return VK_SUCCESS;
+-   }
+-
+    for (uint32_t i = 0; i < count; i++) {
+       VK_FROM_HANDLE(tu_device_memory, mem, ranges[i].memory);
++      if (device->physical_device->memory.types[mem->vk.memory_type_index] &
++          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
++         continue;
++      if (!device->physical_device->has_cached_non_coherent_memory) {
++         tu_finishme(
++            "data cache clean and invalidation are unsupported on this arch!");
++         return VK_SUCCESS;
++      }
+       tu_bo_sync_cache(device, mem->bo, ranges[i].offset, ranges[i].size, op);
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 5ef943a..7ff8f12 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -98,6 +98,8 @@ struct tu_physical_device
+    uint8_t driver_uuid[VK_UUID_SIZE];
+    uint8_t device_uuid[VK_UUID_SIZE];
+    uint8_t cache_uuid[VK_UUID_SIZE];
++   uint8_t device_luid[VK_LUID_SIZE];
++   bool has_device_luid;
+ 
+    struct wsi_device wsi_device;
+ 
+diff --git a/src/freedreno/vulkan/tu_dynamic_rendering.cc b/src/freedreno/vulkan/tu_dynamic_rendering.cc
+index 7101bbd..921fe52 100644
+--- a/src/freedreno/vulkan/tu_dynamic_rendering.cc
++++ b/src/freedreno/vulkan/tu_dynamic_rendering.cc
+@@ -171,8 +171,10 @@ tu_insert_dynamic_cmdbufs(struct tu_device *dev,
+       case SR_IN_CHAIN_AFTER_PRE_CHAIN: {
+          assert(!cmd_buffer);
+          VkResult result = get_cmd_buffer(dev, &cmd_buffer);
+-         if (result != VK_SUCCESS)
++         if (result != VK_SUCCESS) {
++            util_dynarray_fini(&cmds);
+             return result;
++         }
+ 
+          const VkCommandBufferBeginInfo begin = {
+             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+@@ -207,8 +209,10 @@ tu_insert_dynamic_cmdbufs(struct tu_device *dev,
+    struct tu_cmd_buffer **new_cmds = static_cast<struct tu_cmd_buffer **>(
+       vk_alloc(&dev->vk.alloc, cmds.size, alignof(struct tu_cmd_buffer *),
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+-   if (!new_cmds)
++   if (!new_cmds) {
++      util_dynarray_fini(&cmds);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+    memcpy(new_cmds, cmds.data, cmds.size);
+    *cmds_ptr = new_cmds;
+    *size = util_dynarray_num_elements(&cmds, struct tu_cmd_buffer *);
+diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_formats.cc
+index d750f10..4417f8b 100644
+--- a/src/freedreno/vulkan/tu_formats.cc
++++ b/src/freedreno/vulkan/tu_formats.cc
+@@ -644,7 +644,8 @@ tu_get_image_format_properties(
+        (format_feature_flags &
+         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+-       !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
++       (!(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ||
++        (info->flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)) &&
+        !(info->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                         VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
+                         VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))) {
+diff --git a/src/freedreno/vulkan/tu_formats.h b/src/freedreno/vulkan/tu_formats.h
+index bba9e26..91db4c4 100644
+--- a/src/freedreno/vulkan/tu_formats.h
++++ b/src/freedreno/vulkan/tu_formats.h
+@@ -19,8 +19,8 @@
+ 
+ struct tu_native_format
+ {
+-   enum a6xx_format fmt : 8;
+-   enum a3xx_color_swap swap : 8;
++   enum a6xx_format fmt;
++   enum a3xx_color_swap swap;
+ };
+ 
+ struct tu_native_format tu6_format_vtx(enum pipe_format format);
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 5babdee..a39bdc0 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -383,8 +383,11 @@ ubwc_possible(struct tu_device *device,
+     * image on-the-fly, but we don't know which image a binding corresponds to
+     * and we can't change the descriptor so we can't do this.
+     */
++   static int tu_uav_ubwc = -1;
++   if (tu_uav_ubwc < 0)
++      tu_uav_ubwc = debug_get_bool_option("TU_UAV_UBWC", false) ? 1 : 0;
+    if (((usage | stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT) &&
+-       !info->props.supports_uav_ubwc) {
++       !info->props.supports_uav_ubwc && tu_uav_ubwc != 1) {
+       return false;
+    }
+ 
+@@ -609,7 +612,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+          vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+       if (!tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
+                                                    fmt_list)) {
+-         bool mutable_ubwc_fc = device->physical_device->info->props.ubwc_all_formats_compatible;
++         static int tu_mutable_ubwc = -1;
++         if (tu_mutable_ubwc < 0)
++            tu_mutable_ubwc = debug_get_bool_option("TU_MUTABLE_UBWC", false) ? 1 : 0;
++         bool mutable_ubwc_fc =
++            device->physical_device->info->props.ubwc_all_formats_compatible ||
++            tu_mutable_ubwc == 1;
+ 
+          /* NV12 uses a special compression scheme for the Y channel which
+           * doesn't support reinterpretation. We have to fall back to linear
+diff --git a/src/freedreno/vulkan/tu_knl_gsl.cc b/src/freedreno/vulkan/tu_knl_gsl.cc
+new file mode 100644
+index 0000000..26f2a04
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_knl_gsl.cc
+@@ -0,0 +1,1775 @@
++/*
++ * Windows WDDM libgsluser.dll (Qualcomm GSL) backend for Mesa Turnip (Adreno 6xx)
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <dxgi.h>
++#endif
++
++#include <errno.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_debug.h"
++#include "util/u_dynarray.h"
++#include "vk_sync.h"
++#include "vk_sync_timeline.h"
++#include "vk_util.h"
++
++#include "tu_cmd_buffer.h"
++#include "tu_cs.h"
++#include "tu_device.h"
++#include "tu_knl.h"
++#include "tu_queue.h"
++#include "tu_rmv.h"
++
++/* Qualcomm libgsluser.dll function pointer types */
++typedef int32_t (*pfn_gsl_library_open)(uint32_t flags);
++typedef int32_t (*pfn_gsl_library_close)(void);
++typedef const char *(*pfn_gsl_library_version)(void);
++typedef uint32_t (*pfn_gsl_device_open)(int32_t device_id, uint32_t flags);
++typedef int32_t (*pfn_gsl_device_close)(uint32_t devhandle);
++typedef int32_t (*pfn_gsl_device_getinfo)(uint32_t devhandle, void *devinfo);
++typedef int32_t (*pfn_gsl_device_getinfo_ext)(uint32_t devhandle, void *devinfo_ext);
++typedef uint32_t (*pfn_gsl_context_create)(uint32_t devhandle, uint32_t type, uint32_t flags, void *priv);
++typedef int32_t (*pfn_gsl_context_destroy)(uint32_t devhandle, uint32_t ctxthandle);
++typedef int32_t (*pfn_gsl_memory_alloc_pure_64)(uint64_t sizebytes, uint64_t flags, void *memdesc);
++typedef int32_t (*pfn_gsl_memory_free_pure)(void *memdesc);
++typedef int32_t (*pfn_gsl_command_issueib_with_alloc_list)(
++   uint32_t devhandle, uint32_t ctxthandle, void *ib, uint32_t numibs,
++   void *allocations, uint32_t numallocations, uint32_t *timestamp,
++   uint32_t flags, uint64_t syncobj, void *priv_cmd_data);
++typedef int32_t (*pfn_gsl_command_waittimestamp)(
++   uint32_t devhandle, uint32_t ctxthandle, uint32_t timestamp, uint32_t timeout_ms);
++typedef int32_t (*pfn_gsl_command_checktimestamp)(
++   uint32_t devhandle, uint32_t ctxthandle, uint32_t timestamp, int32_t type);
++
++typedef int32_t (*pfn_gsl_device_get_gpu_clock)(uint32_t devhandle, uint32_t *clock);
++
++struct gsl_api {
++   HMODULE mod;
++   bool initialized;
++   uint32_t devhandle;
++   pfn_gsl_library_open library_open;
++   pfn_gsl_library_close library_close;
++   pfn_gsl_library_version library_version;
++   pfn_gsl_device_open device_open;
++   pfn_gsl_device_close device_close;
++   pfn_gsl_device_getinfo device_getinfo;
++   pfn_gsl_device_getinfo_ext device_getinfo_ext;
++   pfn_gsl_context_create context_create;
++   pfn_gsl_context_destroy context_destroy;
++   pfn_gsl_memory_alloc_pure_64 memory_alloc_pure_64;
++   pfn_gsl_memory_free_pure memory_free_pure;
++   pfn_gsl_command_issueib_with_alloc_list command_issueib_with_alloc_list;
++   pfn_gsl_command_waittimestamp command_waittimestamp;
++   pfn_gsl_command_checktimestamp command_checktimestamp;
++   pfn_gsl_device_get_gpu_clock device_get_gpu_clock;
++};
++
++static struct gsl_api g_gsl = {};
++static mtx_t g_gsl_init_mtx;
++static bool g_gsl_mtx_inited = false;
++static uint32_t g_next_bo_id = 1;
++
++static FILE *g_trace_fp = NULL;
++static int g_trace_checked = 0;
++
++static inline bool
++gsl_frame_stats_enabled(void)
++{
++   static int s_stats = -1;
++   if (s_stats < 0)
++      s_stats = debug_get_bool_option("TU_FRAME_STATS", false) ? 1 : 0;
++   return s_stats == 1;
++}
++
++static inline bool
++gsl_pm4_stats_enabled(void)
++{
++   static int s_pm4 = -1;
++   if (s_pm4 < 0)
++      s_pm4 = debug_get_bool_option("TU_PM4_STATS", false) ? 1 : 0;
++   return s_pm4 == 1;
++}
++
++#define PM4_MAX_BOS 16384
++struct pm4_bo_ent {
++   uint64_t iova;
++   const uint8_t *map;
++   uint64_t size;
++};
++static struct pm4_bo_ent g_pm4_bos[PM4_MAX_BOS];
++static uint32_t g_pm4_bo_idx = 0;
++static int64_t g_pm4_t0 = 0;
++static uint32_t g_pm4_sub_cnt = 0;
++
++static void
++pm4_record_bo(uint64_t iova, const void *map, uint64_t size)
++{
++   if (!iova || !map || !size)
++      return;
++   uint32_t idx = __atomic_fetch_add(&g_pm4_bo_idx, 1, __ATOMIC_RELAXED) % PM4_MAX_BOS;
++   g_pm4_bos[idx].iova = iova;
++   g_pm4_bos[idx].map = static_cast<const uint8_t *>(map);
++   g_pm4_bos[idx].size = size;
++}
++
++static const uint32_t *
++pm4_resolve_iova(uint64_t iova, uint32_t dwords)
++{
++   uint32_t n = __atomic_load_n(&g_pm4_bo_idx, __ATOMIC_RELAXED);
++   if (n > PM4_MAX_BOS)
++      n = PM4_MAX_BOS;
++   for (int i = (int)n - 1; i >= 0; i--) {
++      uint64_t b = g_pm4_bos[i].iova;
++      if (iova >= b && iova + (uint64_t)dwords * 4 <= b + g_pm4_bos[i].size)
++         return reinterpret_cast<const uint32_t *>(g_pm4_bos[i].map + (iova - b));
++   }
++   return NULL;
++}
++
++struct pm4_uniq {
++   uint32_t vals[32];
++   uint32_t cnt;
++};
++static void
++pm4_add_uniq(struct pm4_uniq *u, uint32_t v)
++{
++   for (uint32_t i = 0; i < u->cnt; i++)
++      if (u->vals[i] == v)
++         return;
++   if (u->cnt < 32)
++      u->vals[u->cnt++] = v;
++}
++
++struct pm4_sub_stats {
++   uint32_t ib2, ds, draws, cs, wfi, bin, blit;
++   uint32_t lrz_on, lrz_off, ps_emit, ps_pvt_nz, cs_emit, cs_pvt_nz;
++   struct pm4_uniq ps_cntl0, cs_cntl0, ccu_cntl, lrz_cntl;
++};
++
++static inline void
++pm4_record_reg(uint32_t r, uint32_t v, struct pm4_sub_stats *st)
++{
++   if (r == 0x8100) {
++      if (v & 1) st->lrz_on++; else st->lrz_off++;
++      pm4_add_uniq(&st->lrz_cntl, v);
++   } else if (r == 0x8e07) {
++      pm4_add_uniq(&st->ccu_cntl, v);
++   } else if (r == 0xa980) {
++      st->ps_emit++;
++      pm4_add_uniq(&st->ps_cntl0, v);
++   } else if (r == 0xa985 && v != 0) {
++      st->ps_pvt_nz++;
++   } else if (r == 0xa9b0) {
++      st->cs_emit++;
++      pm4_add_uniq(&st->cs_cntl0, v);
++   } else if (r == 0xa9b6 && v != 0) {
++      st->cs_pvt_nz++;
++   }
++}
++
++static void
++pm4_scan(const uint32_t *buf, uint32_t dwords, int depth, struct pm4_sub_stats *st)
++{
++   if (!buf || depth > 3)
++      return;
++   uint32_t i = 0;
++   while (i < dwords) {
++      uint32_t hdr = buf[i];
++      uint32_t type = hdr >> 28;
++      if (type == 4) {
++         uint32_t cnt = hdr & 0x7f;
++         uint32_t reg = (hdr >> 8) & 0x3ffff;
++         if (cnt == 0 || i + 1 + cnt > dwords)
++            break;
++         for (uint32_t k = 0; k < cnt; k++)
++            pm4_record_reg(reg + k, buf[i + 1 + k], st);
++         i += 1 + cnt;
++      } else if (type == 7) {
++         uint32_t cnt = hdr & 0x7fff;
++         uint32_t op = (hdr >> 16) & 0x7f;
++         if (i + 1 + cnt > dwords)
++            break;
++         if (op == 0x3f && cnt >= 3) {
++            uint64_t addr = ((uint64_t)buf[i + 2] << 32) | buf[i + 1];
++            uint32_t sz = buf[i + 3] & 0x3fffff;
++            st->ib2++;
++            pm4_scan(pm4_resolve_iova(addr, sz), sz, depth + 1, st);
++         } else if (op == 0x43 && cnt >= 3) {
++            for (uint32_t j = 0; j + 2 < cnt; j += 3) {
++               uint32_t d0 = buf[i + 1 + j];
++               if ((d0 & (1u << 17)) || (d0 & (1u << 18)))
++                  continue;
++               uint32_t sz = d0 & 0xffff;
++               uint64_t addr = ((uint64_t)buf[i + 1 + j + 2] << 32) | buf[i + 1 + j + 1];
++               if (sz && addr) {
++                  st->ds++;
++                  pm4_scan(pm4_resolve_iova(addr, sz), sz, depth + 1, st);
++               }
++            }
++         } else if (op == 0x5c) {
++            for (uint32_t j = 0; j + 1 < cnt; j += 2)
++               pm4_record_reg(buf[i + 1 + j], buf[i + 2 + j], st);
++         } else if (op == 0x38 || op == 0x28 || op == 0x29 || op == 0x2a || op == 0x24 || op == 0x22) {
++            st->draws++;
++         } else if (op == 0x33 || op == 0x41) {
++            st->cs++;
++         } else if (op == 0x26) {
++            st->wfi++;
++         } else if (op == 0x2e || op == 0x2f) {
++            st->bin++;
++         } else if (op == 0x2c) {
++            st->blit++;
++         }
++         i += 1 + cnt;
++      } else {
++         break;
++      }
++   }
++}
++
++static void
++pm4_print_uniq(const char *lbl, const struct pm4_uniq *u)
++{
++   if (!u->cnt)
++      return;
++   fprintf(stderr, "    %s[%u]:", lbl, u->cnt);
++   for (uint32_t i = 0; i < u->cnt && i < 16; i++)
++      fprintf(stderr, " 0x%08x", u->vals[i]);
++   fprintf(stderr, "\n");
++}
++
++struct passg_state {
++   uint32_t mrt0_info, mrt0_flag_lo, mrt0_flag_hi;
++   uint32_t ds_info, ds_flag_lo, ds_flag_hi;
++   uint32_t scissor_br, ps_cntl0, cs_cntl0, cs_nd0, lrz_cntl, ccu_cntl;
++   uint32_t draws, line_cnt;
++};
++
++static void
++passg_flush_draws(struct passg_state *s)
++{
++   if (s->draws && s->line_cnt < 180) {
++      s->line_cnt++;
++      uint32_t w = (s->scissor_br & 0xffff) + 1;
++      uint32_t h = ((s->scissor_br >> 16) & 0xffff) + 1;
++      fprintf(stderr, "  [RP] %ux%u draws=%u mrt0=0x%04x(ubwc=%d) ds=0x%x(ubwc=%d) ps=0x%08x lrz=0x%x\n",
++              w, h, s->draws, s->mrt0_info & 0xffff, (s->mrt0_flag_lo | s->mrt0_flag_hi) != 0,
++              s->ds_info, (s->ds_flag_lo | s->ds_flag_hi) != 0, s->ps_cntl0, s->lrz_cntl);
++   }
++   s->draws = 0;
++}
++
++static inline void
++passg_rec_reg(uint32_t r, uint32_t v, struct passg_state *s)
++{
++   if (r == 0x8822) { if (v != s->mrt0_info) passg_flush_draws(s); s->mrt0_info = v; }
++   else if (r == 0x8903) s->mrt0_flag_lo = v;
++   else if (r == 0x8904) s->mrt0_flag_hi = v;
++   else if (r == 0x8872) s->ds_info = v;
++   else if (r == 0x8900) s->ds_flag_lo = v;
++   else if (r == 0x8901) s->ds_flag_hi = v;
++   else if (r == 0x80b1) { if (v != s->scissor_br) passg_flush_draws(s); s->scissor_br = v; }
++   else if (r == 0xa980) s->ps_cntl0 = v;
++   else if (r == 0xa9b0) s->cs_cntl0 = v;
++   else if (r == 0xb990) s->cs_nd0 = v;
++   else if (r == 0x8100) s->lrz_cntl = v;
++   else if (r == 0x8e07) s->ccu_cntl = v;
++}
++
++static void
++passg_scan(const uint32_t *buf, uint32_t dwords, int depth, struct passg_state *s)
++{
++   if (!buf || depth > 3)
++      return;
++   uint32_t i = 0;
++   while (i < dwords) {
++      uint32_t hdr = buf[i];
++      uint32_t type = hdr >> 28;
++      if (type == 4) {
++         uint32_t cnt = hdr & 0x7f, reg = (hdr >> 8) & 0x3ffff;
++         if (!cnt || i + 1 + cnt > dwords) break;
++         for (uint32_t k = 0; k < cnt; k++) passg_rec_reg(reg + k, buf[i + 1 + k], s);
++         i += 1 + cnt;
++      } else if (type == 7) {
++         uint32_t cnt = hdr & 0x7fff, op = (hdr >> 16) & 0x7f;
++         if (i + 1 + cnt > dwords) break;
++         if (op == 0x3f && cnt >= 3) {
++            uint64_t addr = ((uint64_t)buf[i + 2] << 32) | buf[i + 1];
++            uint32_t sz = buf[i + 3] & 0x3fffff;
++            passg_scan(pm4_resolve_iova(addr, sz), sz, depth + 1, s);
++         } else if (op == 0x43 && cnt >= 3) {
++            for (uint32_t j = 0; j + 2 < cnt; j += 3) {
++               uint32_t d0 = buf[i + 1 + j];
++               if ((d0 & (1u << 17)) || (d0 & (1u << 18))) continue;
++               uint32_t sz = d0 & 0xffff;
++               uint64_t addr = ((uint64_t)buf[i + 1 + j + 2] << 32) | buf[i + 1 + j + 1];
++               if (sz && addr) passg_scan(pm4_resolve_iova(addr, sz), sz, depth + 1, s);
++            }
++         } else if (op == 0x5c) {
++            for (uint32_t j = 0; j + 1 < cnt; j += 2) passg_rec_reg(buf[i + 1 + j], buf[i + 2 + j], s);
++         } else if (op == 0x38 || op == 0x28 || op == 0x29 || op == 0x2a || op == 0x24 || op == 0x22) {
++            s->draws++;
++         } else if ((op == 0x33 || op == 0x41) && cnt >= 3) {
++            passg_flush_draws(s);
++            if (s->line_cnt < 180) {
++               s->line_cnt++;
++               fprintf(stderr, "  [CS%s] cntl0=0x%08x nd0=0x%08x arg=(%u,%u,%u)\n",
++                       (op == 0x41) ? "_IND" : "", s->cs_cntl0, s->cs_nd0,
++                       buf[i + 2], buf[i + 3], buf[i + 4]);
++            }
++         } else if (op == 0x2e || op == 0x2f) {
++            passg_flush_draws(s);
++            if (s->line_cnt < 180) { s->line_cnt++; fprintf(stderr, "  [BINDATA] op=0x%x\n", op); }
++         } else if (op == 0x2c) {
++            passg_flush_draws(s);
++            if (s->line_cnt < 180) { s->line_cnt++; fprintf(stderr, "  [BLIT]\n"); }
++         } else if (op == 0x65 && cnt >= 1) {
++            passg_flush_draws(s);
++            if (s->line_cnt < 180) { s->line_cnt++; fprintf(stderr, "  [MARKER] 0x%x ccu=0x%08x\n", buf[i + 1], s->ccu_cntl); }
++         }
++         i += 1 + cnt;
++      } else break;
++   }
++}
++
++static void
++pm4_maybe_dump_submit(const uint32_t *ib_ptr, uint32_t total_dwords, uint32_t ctx_id, uint32_t ts, int64_t submit_t0)
++{
++   if (!gsl_pm4_stats_enabled() || !ib_ptr)
++      return;
++   int64_t now = os_time_get_nano();
++   int64_t t0 = __atomic_load_n(&g_pm4_t0, __ATOMIC_RELAXED);
++   if (t0 == 0) {
++      __atomic_compare_exchange_n(&g_pm4_t0, &t0, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++      return;
++   }
++   double ms = (double)(now - t0) / 1e6;
++   if (ms < 34000.0 || ms > 37000.0)
++      return;
++   uint32_t sub = __atomic_fetch_add(&g_pm4_sub_cnt, 1, __ATOMIC_RELAXED) + 1;
++   if (sub > 10)
++      return;
++   g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0xFFFFFFFFu);
++   double gpu_ms = (double)(os_time_get_nano() - submit_t0) / 1e6;
++   struct pm4_sub_stats st = {};
++   pm4_scan(ib_ptr, total_dwords, 1, &st);
++   fprintf(stderr,
++           "[PM4-TU %.2fms] sub#%u ts=%u gpu=%.2fms dw=%u -> ib2=%u ds=%u draws=%u cs=%u wfi=%u bin=%u blit=%u lrz=%u/%u ps=%u(pvt=%u) cs_sh=%u(pvt=%u)\n",
++           ms, sub, ts, gpu_ms, total_dwords, st.ib2, st.ds, st.draws, st.cs, st.wfi, st.bin, st.blit,
++           st.lrz_on, st.lrz_off, st.ps_emit, st.ps_pvt_nz, st.cs_emit, st.cs_pvt_nz);
++   if (st.cs > 20 && st.draws > 50 && st.draws < 200) {
++      fprintf(stderr, "=== TURNIP PASS_G sub#%u ===\n", sub);
++      struct passg_state ps = {};
++      passg_scan(ib_ptr, total_dwords, 1, &ps);
++      passg_flush_draws(&ps);
++   }
++   pm4_print_uniq("PS_CNTL0", &st.ps_cntl0);
++   pm4_print_uniq("CS_CNTL0", &st.cs_cntl0);
++   pm4_print_uniq("CCU_CNTL", &st.ccu_cntl);
++   pm4_print_uniq("LRZ_CNTL", &st.lrz_cntl);
++   fflush(stderr);
++}
++
++static uint64_t g_stat_submits = 0;
++static uint64_t g_stat_empty_submits = 0;
++static uint64_t g_stat_ib_bytes = 0;
++static uint64_t g_stat_issueib_ns = 0;
++static uint64_t g_stat_copy_ns = 0;
++static uint64_t g_stat_wait_calls = 0;
++static uint64_t g_stat_wait_ns = 0;
++static uint64_t g_stat_spin_calls = 0;
++static uint64_t g_stat_spin_ns = 0;
++static int64_t g_stat_window_ns = 0;
++static mtx_t g_stat_mtx;
++static bool g_stat_mtx_inited = false;
++
++static void
++gsl_stats_maybe_report(void)
++{
++   if (!gsl_frame_stats_enabled())
++      return;
++   if (!g_stat_mtx_inited) {
++      mtx_init(&g_stat_mtx, mtx_plain);
++      g_stat_mtx_inited = true;
++   }
++   int64_t now = os_time_get_nano();
++   int64_t prev = __atomic_load_n(&g_stat_window_ns, __ATOMIC_RELAXED);
++   if (prev == 0) {
++      __atomic_compare_exchange_n(&g_stat_window_ns, &prev, now, false,
++                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++      return;
++   }
++   if (now - prev < 1000000000LL)
++      return;
++   if (mtx_trylock(&g_stat_mtx) != thrd_success)
++      return;
++   prev = __atomic_load_n(&g_stat_window_ns, __ATOMIC_RELAXED);
++   if (now - prev >= 1000000000LL) {
++      __atomic_store_n(&g_stat_window_ns, now, __ATOMIC_RELAXED);
++      uint64_t subs = __atomic_exchange_n(&g_stat_submits, 0, __ATOMIC_RELAXED);
++      uint64_t emp = __atomic_exchange_n(&g_stat_empty_submits, 0, __ATOMIC_RELAXED);
++      uint64_t bytes = __atomic_exchange_n(&g_stat_ib_bytes, 0, __ATOMIC_RELAXED);
++      uint64_t iss = __atomic_exchange_n(&g_stat_issueib_ns, 0, __ATOMIC_RELAXED);
++      uint64_t cpy = __atomic_exchange_n(&g_stat_copy_ns, 0, __ATOMIC_RELAXED);
++      uint64_t wcalls = __atomic_exchange_n(&g_stat_wait_calls, 0, __ATOMIC_RELAXED);
++      uint64_t wns = __atomic_exchange_n(&g_stat_wait_ns, 0, __ATOMIC_RELAXED);
++      uint64_t scalls = __atomic_exchange_n(&g_stat_spin_calls, 0, __ATOMIC_RELAXED);
++      uint64_t sns = __atomic_exchange_n(&g_stat_spin_ns, 0, __ATOMIC_RELAXED);
++      uint32_t clk = 0;
++      if (g_gsl.device_get_gpu_clock && g_gsl.devhandle)
++         g_gsl.device_get_gpu_clock(g_gsl.devhandle, &clk);
++      double dt_ms = (double)(now - prev) / 1e6;
++      fprintf(stderr,
++              "[GSL-STAT] dt=%.0fms subs=%llu(emp=%llu) ib=%.1fKB wait=%llux/%.2fms spin=%llux/%.2fms issueib=%.2fms copy=%.2fms clk=%u\n",
++              dt_ms, (unsigned long long)subs, (unsigned long long)emp,
++              (double)bytes / 1024.0, (unsigned long long)wcalls,
++              (double)wns / 1e6, (unsigned long long)scalls,
++              (double)sns / 1e6, (double)iss / 1e6, (double)cpy / 1e6, clk);
++      fflush(stderr);
++   }
++   mtx_unlock(&g_stat_mtx);
++}
++
++static void
++gsl_trace(const char *fmt, ...)
++{
++   if (!g_trace_checked) {
++      g_trace_checked = 1;
++      const char *p = getenv("TU_GSL_TRACE");
++      if (p && p[0])
++         g_trace_fp = fopen(p, "w");
++   }
++   if (!g_trace_fp)
++      return;
++   va_list ap;
++   va_start(ap, fmt);
++   fprintf(g_trace_fp, "[T%lu] ", (unsigned long)GetCurrentThreadId());
++   vfprintf(g_trace_fp, fmt, ap);
++   fprintf(g_trace_fp, "\n");
++   fflush(g_trace_fp);
++   va_end(ap);
++}
++
++/* Matches libgsluser.dll WDDM gsl_command_buffer_object_t (0x20 bytes) */
++struct gsl_cmd_buf_obj {
++   void *memdesc;
++   uint64_t sizedwords;
++   uint64_t offset;
++   uint64_t flags;
++};
++
++/* Matches libgsluser.dll D3DKMTSubmitCommand private data wrapper (0x10 bytes) */
++struct gsl_priv_cmd_data {
++   void *pData;
++   uint32_t size;
++   uint32_t pad;
++};
++
++static HMODULE
++load_libgsluser_dll(void)
++{
++   const char *env_path = getenv("TU_GSL_DLL");
++   if (env_path && env_path[0]) {
++      HMODULE m = LoadLibraryA(env_path);
++      if (m)
++         return m;
++   }
++
++   HMODULE m = LoadLibraryA("libgsluser.dll");
++   if (m)
++      return m;
++
++   /* Auto-discover inside DriverStore\FileRepository\qcdx8280* */
++   const char *repo = "C:\\Windows\\System32\\DriverStore\\FileRepository";
++   char pattern[MAX_PATH];
++   snprintf(pattern, sizeof(pattern), "%s\\qcdx8280*", repo);
++
++   WIN32_FIND_DATAA fd;
++   HANDLE hFind = FindFirstFileA(pattern, &fd);
++   if (hFind != INVALID_HANDLE_VALUE) {
++      do {
++         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++            char dll_path[MAX_PATH];
++            snprintf(dll_path, sizeof(dll_path), "%s\\%s\\libgsluser.dll",
++                     repo, fd.cFileName);
++            m = LoadLibraryA(dll_path);
++            if (m) {
++               FindClose(hFind);
++               return m;
++            }
++         }
++      } while (FindNextFileA(hFind, &fd));
++      FindClose(hFind);
++   }
++
++   return NULL;
++}
++
++static bool
++gsl_ensure_loaded(void)
++{
++   if (!g_gsl_mtx_inited) {
++      mtx_init(&g_gsl_init_mtx, mtx_plain);
++      g_gsl_mtx_inited = true;
++   }
++
++   mtx_lock(&g_gsl_init_mtx);
++   if (g_gsl.initialized) {
++      mtx_unlock(&g_gsl_init_mtx);
++      return true;
++   }
++
++   HMODULE mod = load_libgsluser_dll();
++   if (!mod) {
++      mesa_loge("turnip-gsl: failed to load libgsluser.dll");
++      mtx_unlock(&g_gsl_init_mtx);
++      return false;
++   }
++
++#define LOAD_SYM(field, name)                                              \
++   do {                                                                    \
++      g_gsl.field = (pfn_##name)GetProcAddress(mod, #name);                \
++      if (!g_gsl.field) {                                                  \
++         mesa_loge("turnip-gsl: missing export %s in libgsluser.dll", #name); \
++         FreeLibrary(mod);                                                 \
++         mtx_unlock(&g_gsl_init_mtx);                                      \
++         return false;                                                     \
++      }                                                                    \
++   } while (0)
++
++   LOAD_SYM(library_open, gsl_library_open);
++   LOAD_SYM(library_close, gsl_library_close);
++   LOAD_SYM(library_version, gsl_library_version);
++   LOAD_SYM(device_open, gsl_device_open);
++   LOAD_SYM(device_close, gsl_device_close);
++   LOAD_SYM(device_getinfo, gsl_device_getinfo);
++   LOAD_SYM(device_getinfo_ext, gsl_device_getinfo_ext);
++   LOAD_SYM(context_create, gsl_context_create);
++   LOAD_SYM(context_destroy, gsl_context_destroy);
++   LOAD_SYM(memory_alloc_pure_64, gsl_memory_alloc_pure_64);
++   LOAD_SYM(memory_free_pure, gsl_memory_free_pure);
++   LOAD_SYM(command_issueib_with_alloc_list, gsl_command_issueib_with_alloc_list);
++   LOAD_SYM(command_waittimestamp, gsl_command_waittimestamp);
++   LOAD_SYM(command_checktimestamp, gsl_command_checktimestamp);
++#undef LOAD_SYM
++   g_gsl.device_get_gpu_clock =
++      (pfn_gsl_device_get_gpu_clock)GetProcAddress(mod, "gsl_device_get_gpu_clock");
++
++   if (g_gsl.library_open(0) != 0) {
++      mesa_loge("turnip-gsl: gsl_library_open(0) failed");
++      FreeLibrary(mod);
++      mtx_unlock(&g_gsl_init_mtx);
++      return false;
++   }
++
++   uint32_t dev = g_gsl.device_open(1 /* GSL_DEVICE_3D */, 0);
++   if (dev == 0) {
++      mesa_loge("turnip-gsl: gsl_device_open(1, 0) failed");
++      g_gsl.library_close();
++      FreeLibrary(mod);
++      mtx_unlock(&g_gsl_init_mtx);
++      return false;
++   }
++
++   g_gsl.mod = mod;
++   g_gsl.devhandle = dev;
++   g_gsl.initialized = true;
++   mtx_unlock(&g_gsl_init_mtx);
++   return true;
++}
++
++/* ==================== Sync Objects ==================== */
++
++enum gsl_syncobj_state {
++   GSL_SYNCOBJ_STATE_UNSIGNALED,
++   GSL_SYNCOBJ_STATE_SIGNALED,
++   GSL_SYNCOBJ_STATE_TS,
++};
++
++struct gsl_syncobj {
++   enum gsl_syncobj_state state;
++   struct tu_queue *queue;
++   uint32_t timestamp;
++};
++
++struct vk_gsl_syncobj {
++   struct vk_sync vk;
++   struct gsl_syncobj syncobj;
++};
++
++static uint32_t
++abs_ns_to_rel_ms(uint64_t abs_timeout_ns)
++{
++   if (abs_timeout_ns == UINT64_MAX)
++      return 0xFFFFFFFFu; /* GSL_TIMEOUT_INFINITE */
++   int64_t now = os_time_get_nano();
++   if ((int64_t)abs_timeout_ns <= now)
++      return 0;
++   uint64_t diff_ms = (abs_timeout_ns - (uint64_t)now + 999999ull) / 1000000ull;
++   if (diff_ms > 0xFFFFFFFEull)
++      return 0xFFFFFFFEu;
++   return (uint32_t)diff_ms;
++}
++
++/* Per-queue staging IB1 ringbuffer + per-context wait serialization.
++ * Qualcomm's libgsluser.dll stores a single cached syncobj at [ctx+0x30] and
++ * clears it to NULL inside gsl_linux_context_syncobj_create without locking;
++ * concurrent gsl_command_waittimestamp calls on the same ctx race into
++ * gsl_linux_context_readtimestamp -> NULL+0x8 crash. Serializing waits per-ctx
++ * plus tracking monotonic retired_ts eliminates both the crash and redundant calls. */
++struct gsl_ib_ring {
++   uint32_t ctx_id;
++   uint8_t *priv;
++   uint32_t *handle_ptr;
++   uint8_t *memdesc;
++   uint8_t *hostptr;
++   uint64_t gpuaddr;
++   uint64_t size;
++   uint64_t offset;
++   uint32_t wrap_ts;
++   uint32_t last_ts;
++   mtx_t wait_mtx;
++   bool wait_mtx_inited;
++   bool has_submitted;
++   bool syncobj_ready;
++   uint32_t retired_ts;
++};
++
++#define GSL_MAX_RINGS 64
++static struct gsl_ib_ring g_ib_rings[GSL_MAX_RINGS];
++static mtx_t g_ring_mtx;
++static bool g_ring_mtx_inited = false;
++
++static struct gsl_ib_ring *
++gsl_get_ring(uint32_t ctx_id)
++{
++   if (ctx_id == 0)
++      return NULL;
++   if (!g_ring_mtx_inited) {
++      mtx_init(&g_ring_mtx, mtx_plain);
++      g_ring_mtx_inited = true;
++   }
++   mtx_lock(&g_ring_mtx);
++   struct gsl_ib_ring *found = NULL;
++   struct gsl_ib_ring *empty = NULL;
++   for (int i = 0; i < GSL_MAX_RINGS; i++) {
++      if (g_ib_rings[i].ctx_id == ctx_id) {
++         found = &g_ib_rings[i];
++         break;
++      }
++      if (!empty && g_ib_rings[i].ctx_id == 0)
++         empty = &g_ib_rings[i];
++   }
++   if (!found && empty) {
++      if (!empty->wait_mtx_inited) {
++         mtx_init(&empty->wait_mtx, mtx_plain);
++         empty->wait_mtx_inited = true;
++      }
++      empty->priv = NULL;
++      empty->handle_ptr = NULL;
++      empty->memdesc = NULL;
++      empty->hostptr = NULL;
++      empty->gpuaddr = 0;
++      empty->size = 0;
++      empty->offset = 0;
++      empty->wrap_ts = 0;
++      empty->last_ts = 0;
++      empty->syncobj_ready = false;
++      __atomic_store_n(&empty->has_submitted, false, __ATOMIC_RELEASE);
++      __atomic_store_n(&empty->retired_ts, 0u, __ATOMIC_RELEASE);
++      __atomic_store_n(&empty->ctx_id, ctx_id, __ATOMIC_RELEASE);
++      found = empty;
++   }
++   mtx_unlock(&g_ring_mtx);
++   return found;
++}
++
++static inline void
++gsl_ring_mark_retired_locked(struct gsl_ib_ring *ring, uint32_t ts)
++{
++   uint32_t cur = __atomic_load_n(&ring->retired_ts, __ATOMIC_RELAXED);
++   if (cur == 0 || (int32_t)(ts - cur) > 0)
++      __atomic_store_n(&ring->retired_ts, ts, __ATOMIC_RELEASE);
++}
++
++static VkResult
++gsl_wait_ts_ctx(struct gsl_ib_ring *ring, uint32_t ctx_id, uint32_t ts, uint64_t abs_timeout_ns)
++{
++   if (ctx_id == 0 || ts == 0 || ts == 0xFFFFFFFFu)
++      return VK_SUCCESS;
++   if (!ring)
++      ring = gsl_get_ring(ctx_id);
++   if (!ring || !__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
++      return VK_SUCCESS;
++
++   /* Lock-free fast path: already observed retired_ts >= ts */
++   uint32_t ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
++   if (ret != 0 && (int32_t)(ts - ret) <= 0)
++      return VK_SUCCESS;
++
++   mtx_lock(&ring->wait_mtx);
++
++   /* Re-check under lock (context may have retired or closed while waiting) */
++   if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
++      mtx_unlock(&ring->wait_mtx);
++      return VK_SUCCESS;
++   }
++   ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
++   if (ret != 0 && (int32_t)(ts - ret) <= 0) {
++      mtx_unlock(&ring->wait_mtx);
++      return VK_SUCCESS;
++   }
++
++   /* Fast non-blocking check ONLY after [ctx+0x30] syncobj is initialized */
++   if (ring->syncobj_ready &&
++       g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
++      gsl_ring_mark_retired_locked(ring, ts);
++      mtx_unlock(&ring->wait_mtx);
++      return VK_SUCCESS;
++   }
++
++   uint32_t ms = abs_ns_to_rel_ms(abs_timeout_ns);
++   if (ms == 0) {
++      mtx_unlock(&ring->wait_mtx);
++      return VK_TIMEOUT;
++   }
++
++   /*
++    * In Qualcomm's Windows libgsluser.dll, gsl_command_waittimestamp only uses
++    * the hardware-interrupt kernel wait (D3DKMTWaitForSynchronizationObjectFromCpu)
++    * when timeout_ms == 0xFFFFFFFF (GSL_TIMEOUT_INFINITE). Any finite timeout
++    * falls back to a Sleep(1) polling loop (~15.6ms Windows timer granularity!).
++    * Also, the first 0xFFFFFFFF wait initializes [ctx+0x30] safely.
++    */
++   if (ms == 0xFFFFFFFFu || ms >= 500u || !ring->syncobj_ready) {
++      gsl_trace("wait_ts START ctx=%u ts=%u ms=%u", ctx_id, ts, ms);
++      int64_t wt0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
++      int32_t rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0xFFFFFFFFu);
++      if (wt0) {
++         __atomic_fetch_add(&g_stat_wait_calls, 1, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_wait_ns, (uint64_t)(os_time_get_nano() - wt0), __ATOMIC_RELAXED);
++      }
++      gsl_trace("wait_ts END   ctx=%u ts=%u rc=%d", ctx_id, ts, rc);
++      if (rc == 0) {
++         ring->syncobj_ready = true;
++         gsl_ring_mark_retired_locked(ring, ts);
++      }
++      mtx_unlock(&ring->wait_mtx);
++      return (rc == 0) ? VK_SUCCESS : VK_TIMEOUT;
++   }
++
++   mtx_unlock(&ring->wait_mtx);
++
++   int64_t sp0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
++   for (int iter = 0;; iter++) {
++      mtx_lock(&ring->wait_mtx);
++      if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
++         mtx_unlock(&ring->wait_mtx);
++         if (sp0) {
++            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
++         }
++         return VK_SUCCESS;
++      }
++      ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
++      if (ret != 0 && (int32_t)(ts - ret) <= 0) {
++         mtx_unlock(&ring->wait_mtx);
++         if (sp0) {
++            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
++         }
++         return VK_SUCCESS;
++      }
++      if (ring->syncobj_ready &&
++          g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
++         gsl_ring_mark_retired_locked(ring, ts);
++         mtx_unlock(&ring->wait_mtx);
++         if (sp0) {
++            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
++         }
++         return VK_SUCCESS;
++      }
++      mtx_unlock(&ring->wait_mtx);
++
++      if (os_time_get_nano() >= (int64_t)abs_timeout_ns) {
++         if (sp0) {
++            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
++         }
++         return VK_TIMEOUT;
++      }
++      if (iter < 64)
++         YieldProcessor();
++      else if (iter < 256)
++         SwitchToThread();
++      else
++         Sleep(1);
++   }
++}
++
++static VkResult
++gsl_wait_ts(struct tu_queue *queue, uint32_t ts, uint64_t abs_timeout_ns)
++{
++   if (!queue || !queue->msm_queue_id)
++      return VK_SUCCESS;
++   return gsl_wait_ts_ctx(NULL, queue->msm_queue_id, ts, abs_timeout_ns);
++}
++
++static VkResult
++gsl_syncobj_wait(struct gsl_syncobj *s, uint64_t abs_timeout_ns)
++{
++   enum gsl_syncobj_state st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
++   switch (st) {
++   case GSL_SYNCOBJ_STATE_SIGNALED:
++      return VK_SUCCESS;
++   case GSL_SYNCOBJ_STATE_UNSIGNALED:
++      if (abs_timeout_ns != 0)
++         gsl_trace("syncobj_wait UNSIGNALED! timeout=%llu", (unsigned long long)abs_timeout_ns);
++      return VK_TIMEOUT;
++   case GSL_SYNCOBJ_STATE_TS: {
++      struct tu_queue *q = s->queue;
++      uint32_t ts = s->timestamp;
++      if (!q)
++         return VK_SUCCESS;
++      VkResult res = gsl_wait_ts(q, ts, abs_timeout_ns);
++      if (res == VK_SUCCESS)
++         __atomic_store_n(&s->state, GSL_SYNCOBJ_STATE_SIGNALED, __ATOMIC_RELEASE);
++      return res;
++   }
++   default:
++      return VK_ERROR_UNKNOWN;
++   }
++}
++
++static VkResult
++vk_gsl_sync_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value)
++{
++   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
++   s->syncobj.queue = NULL;
++   s->syncobj.timestamp = 0;
++   __atomic_store_n(&s->syncobj.state,
++                    initial_value ? GSL_SYNCOBJ_STATE_SIGNALED : GSL_SYNCOBJ_STATE_UNSIGNALED,
++                    __ATOMIC_RELEASE);
++   return VK_SUCCESS;
++}
++
++static void
++vk_gsl_sync_finish(struct vk_device *device, struct vk_sync *sync)
++{
++}
++
++static VkResult
++vk_gsl_sync_reset(struct vk_device *device, struct vk_sync *sync)
++{
++   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
++   __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_UNSIGNALED, __ATOMIC_RELEASE);
++   s->syncobj.queue = NULL;
++   s->syncobj.timestamp = 0;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_gsl_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *src)
++{
++   struct vk_gsl_syncobj *d = container_of(dst, struct vk_gsl_syncobj, vk);
++   struct vk_gsl_syncobj *s = container_of(src, struct vk_gsl_syncobj, vk);
++   enum gsl_syncobj_state st = __atomic_load_n(&s->syncobj.state, __ATOMIC_ACQUIRE);
++   d->syncobj.queue = s->syncobj.queue;
++   d->syncobj.timestamp = s->syncobj.timestamp;
++   __atomic_store_n(&d->syncobj.state, st, __ATOMIC_RELEASE);
++   __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_UNSIGNALED, __ATOMIC_RELEASE);
++   s->syncobj.queue = NULL;
++   s->syncobj.timestamp = 0;
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_gsl_sync_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
++   __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_SIGNALED, __ATOMIC_RELEASE);
++   return VK_SUCCESS;
++}
++
++static VkResult
++vk_gsl_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t wait_value,
++                 enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   if (wait_flags & VK_SYNC_WAIT_PENDING)
++      return VK_SUCCESS;
++   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
++   return gsl_syncobj_wait(&s->syncobj, abs_timeout_ns);
++}
++
++static VkResult
++vk_gsl_sync_wait_many(struct vk_device *device, uint32_t wait_count,
++                      const struct vk_sync_wait *waits,
++                      enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
++{
++   if (wait_flags & VK_SYNC_WAIT_PENDING)
++      return VK_SUCCESS;
++
++   if (wait_flags & VK_SYNC_WAIT_ANY) {
++      for (;;) {
++         for (uint32_t i = 0; i < wait_count; i++) {
++            struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
++            if (gsl_syncobj_wait(&s->syncobj, 0) == VK_SUCCESS)
++               return VK_SUCCESS;
++         }
++         if (abs_ns_to_rel_ms(abs_timeout_ns) == 0)
++            return VK_TIMEOUT;
++         Sleep(1);
++      }
++   } else {
++      for (uint32_t i = 0; i < wait_count; i++) {
++         struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
++         VkResult res = gsl_syncobj_wait(&s->syncobj, abs_timeout_ns);
++         if (res != VK_SUCCESS)
++            return res;
++      }
++      return VK_SUCCESS;
++   }
++}
++
++static const struct vk_sync_type vk_gsl_sync_type = {
++   .size = sizeof(struct vk_gsl_syncobj),
++   .features = static_cast<enum vk_sync_features>(
++      VK_SYNC_FEATURE_BINARY |
++      VK_SYNC_FEATURE_GPU_WAIT |
++      VK_SYNC_FEATURE_GPU_MULTI_WAIT |
++      VK_SYNC_FEATURE_CPU_WAIT |
++      VK_SYNC_FEATURE_CPU_RESET |
++      VK_SYNC_FEATURE_CPU_SIGNAL |
++      VK_SYNC_FEATURE_WAIT_ANY |
++      VK_SYNC_FEATURE_WAIT_PENDING),
++   .init = vk_gsl_sync_init,
++   .finish = vk_gsl_sync_finish,
++   .signal = vk_gsl_sync_signal,
++   .reset = vk_gsl_sync_reset,
++   .move = vk_gsl_sync_move,
++   .wait = vk_gsl_sync_wait,
++   .wait_many = vk_gsl_sync_wait_many,
++};
++
++/* ==================== Device & Queues ==================== */
++
++static VkResult
++gsl_device_init(struct tu_device *dev)
++{
++   dev->fd = -1;
++   return VK_SUCCESS;
++}
++
++static void
++gsl_device_finish(struct tu_device *dev)
++{
++}
++
++static int
++gsl_device_get_gpu_timestamp(struct tu_device *dev, uint64_t *ts)
++{
++   *ts = (uint64_t)os_time_get_nano();
++   return 0;
++}
++
++static int
++gsl_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
++{
++   *suspend_count = 0;
++   return 0;
++}
++
++static VkResult
++gsl_device_check_status(struct tu_device *dev)
++{
++   return VK_SUCCESS;
++}
++
++static bool
++gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
++{
++   uint64_t want = min_size < (2ull << 20) ? (2ull << 20) : align64(min_size * 2, 0x10000);
++   if (ring->memdesc && ring->size >= min_size)
++      return true;
++
++   /* Wait for any previous IB1 in old ring before freeing */
++   if (ring->memdesc) {
++      if (ring->last_ts)
++         gsl_wait_ts_ctx(ring, ring->ctx_id, ring->last_ts, UINT64_MAX);
++      g_gsl.memory_free_pure(ring->memdesc);
++      free(ring->memdesc);
++      free(ring->handle_ptr);
++      free(ring->priv);
++      ring->memdesc = NULL;
++      ring->handle_ptr = NULL;
++      ring->priv = NULL;
++      ring->hostptr = NULL;
++      ring->gpuaddr = 0;
++      ring->size = 0;
++      ring->offset = 0;
++      ring->wrap_ts = 0;
++      ring->last_ts = 0;
++   }
++
++   uint8_t *priv = static_cast<uint8_t *>(calloc(1, 0x130));
++   uint32_t *out_handle = static_cast<uint32_t *>(calloc(1, sizeof(uint32_t)));
++   uint8_t *memdesc = static_cast<uint8_t *>(calloc(1, 0x100));
++   if (!priv || !out_handle || !memdesc) {
++      free(priv);
++      free(out_handle);
++      free(memdesc);
++      return false;
++   }
++
++   uint32_t priv_size = 0x130;
++   uint32_t align32 = 0x10000;
++   uint32_t one = 1;
++   uint32_t d0_val = 7;
++   memcpy(priv + 0x00, &priv_size, 4);
++   memcpy(priv + 0x10, &want, 8);
++   memcpy(priv + 0x18, &align32, 4);
++   memcpy(priv + 0x38, &one, 4);
++   memcpy(priv + 0xd0, &d0_val, 4);
++   memcpy(priv + 0xe8, &one, 4);
++   memcpy(priv + 0xf4, &one, 4);
++
++   uint64_t priv_ptr = (uint64_t)(uintptr_t)priv;
++   uint64_t handle_ptr = (uint64_t)(uintptr_t)out_handle;
++   uint32_t handle_sz = 4;
++   memcpy(memdesc + 0x30, &priv_ptr, 8);
++   memcpy(memdesc + 0x40, &priv_ptr, 8);
++   memcpy(memdesc + 0x48, &priv_size, 4);
++   memcpy(memdesc + 0x4c, &g_gsl.devhandle, 4);
++   memcpy(memdesc + 0x50, &one, 4);
++   memcpy(memdesc + 0x58, &handle_ptr, 8);
++   memcpy(memdesc + 0x60, &handle_sz, 4);
++
++   uint64_t gsl_flags = 0x8B000000ull | (16ull << 16);
++   if (g_gsl.memory_alloc_pure_64(want, gsl_flags, memdesc) != 0) {
++      free(priv);
++      free(out_handle);
++      free(memdesc);
++      return false;
++   }
++
++   void *hostptr = NULL;
++   uint64_t gpuaddr = 0;
++   memcpy(&hostptr, memdesc + 0x00, 8);
++   memcpy(&gpuaddr, memdesc + 0x08, 8);
++
++   ring->priv = priv;
++   ring->handle_ptr = out_handle;
++   ring->memdesc = memdesc;
++   ring->hostptr = static_cast<uint8_t *>(hostptr);
++   ring->gpuaddr = gpuaddr;
++   ring->size = want;
++   ring->offset = 0;
++   ring->wrap_ts = 0;
++   ring->last_ts = 0;
++   return true;
++}
++
++static void
++gsl_free_ring_and_destroy_ctx(uint32_t ctx_id)
++{
++   struct gsl_ib_ring *ring = gsl_get_ring(ctx_id);
++   if (ring) {
++      if (ring->last_ts)
++         gsl_wait_ts_ctx(ring, ctx_id, ring->last_ts, UINT64_MAX);
++      mtx_lock(&ring->wait_mtx);
++      if (ring->memdesc) {
++         g_gsl.memory_free_pure(ring->memdesc);
++         free(ring->memdesc);
++         free(ring->handle_ptr);
++         free(ring->priv);
++         ring->memdesc = NULL;
++         ring->handle_ptr = NULL;
++         ring->priv = NULL;
++         ring->hostptr = NULL;
++         ring->gpuaddr = 0;
++         ring->size = 0;
++         ring->offset = 0;
++         ring->wrap_ts = 0;
++         ring->last_ts = 0;
++      }
++      ring->syncobj_ready = false;
++      __atomic_store_n(&ring->has_submitted, false, __ATOMIC_RELEASE);
++      __atomic_store_n(&ring->retired_ts, 0u, __ATOMIC_RELEASE);
++      __atomic_store_n(&ring->ctx_id, 0u, __ATOMIC_RELEASE);
++      g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
++      mtx_unlock(&ring->wait_mtx);
++   } else {
++      g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
++   }
++}
++
++static int
++gsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
++{
++   /* GSL_CONTEXT_TYPE_VK = 5, flags = SUBMIT_IB_LIST(0x10) | PREAMBLE(0x40) | NO_GMEM_ALLOC(0x80) = 0xD0 */
++   uint32_t ctx_type = (uint32_t)debug_get_num_option("TU_GSL_CTX_TYPE", 5);
++   uint32_t ctx_flags = (uint32_t)debug_get_num_option("TU_GSL_CTX_FLAGS", 0xD0);
++   uint32_t ctx_priv[16] = { 0 };
++   uint32_t ctx = g_gsl.context_create(g_gsl.devhandle, ctx_type, ctx_flags, ctx_priv);
++   if (ctx == 0 || ctx == 0xFFFFFFFFu) {
++      mesa_loge("turnip-gsl: gsl_context_create failed");
++      return -1;
++   }
++   gsl_get_ring(ctx);
++   queue->msm_queue_id = ctx;
++   queue->fence = 0;
++   return 0;
++}
++
++static void
++gsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
++{
++   if (queue->msm_queue_id) {
++      uint32_t ctx_id = queue->msm_queue_id;
++      queue->msm_queue_id = 0;
++      gsl_free_ring_and_destroy_ctx(ctx_id);
++   }
++}
++
++/* ==================== Buffer Objects ==================== */
++
++static VkResult
++gsl_bo_init(struct tu_device *dev,
++            struct vk_object_base *base,
++            struct tu_bo **out_bo,
++            uint64_t size,
++            uint64_t align,
++            uint64_t client_iova,
++            VkMemoryPropertyFlags mem_property,
++            enum tu_bo_alloc_flags flags,
++            struct tu_sparse_vma *lazy_vma,
++            const char *name)
++{
++   if (client_iova) {
++      return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
++                       "client_iova not supported on WDDM GSL");
++   }
++
++   uint64_t req_align = align > os_page_size ? align : os_page_size;
++   uint64_t aligned_size = align64(size, req_align);
++
++   uint8_t *priv = static_cast<uint8_t *>(calloc(1, 0x130));
++   uint32_t *out_handle = static_cast<uint32_t *>(calloc(1, sizeof(uint32_t)));
++   uint8_t *memdesc = static_cast<uint8_t *>(calloc(1, 0x100));
++   if (!priv || !out_handle || !memdesc) {
++      free(priv);
++      free(out_handle);
++      free(memdesc);
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   /* Populate WDDM KMD PrivateDriverData (0x130 bytes) */
++   uint32_t priv_size = 0x130;
++   uint32_t align32 = (uint32_t)(req_align > 0x100000 ? 0x100000 : req_align);
++   uint32_t one = 1;
++   uint32_t d0_val = 7;
++   memcpy(priv + 0x00, &priv_size, 4);
++   memcpy(priv + 0x10, &aligned_size, 8);
++   memcpy(priv + 0x18, &align32, 4);
++   memcpy(priv + 0x38, &one, 4);
++   memcpy(priv + 0xd0, &d0_val, 4);
++   memcpy(priv + 0xe8, &one, 4);
++   memcpy(priv + 0xf4, &one, 4);
++
++   /* Populate Windows WDDM fields inside gsl_memdesc_t */
++   uint64_t priv_ptr = (uint64_t)(uintptr_t)priv;
++   uint64_t handle_ptr = (uint64_t)(uintptr_t)out_handle;
++   uint32_t handle_sz = 4;
++   memcpy(memdesc + 0x30, &priv_ptr, 8);
++   memcpy(memdesc + 0x40, &priv_ptr, 8);
++   memcpy(memdesc + 0x48, &priv_size, 4);
++   memcpy(memdesc + 0x4c, &g_gsl.devhandle, 4);
++   memcpy(memdesc + 0x50, &one, 4);
++   memcpy(memdesc + 0x58, &handle_ptr, 8);
++   memcpy(memdesc + 0x60, &handle_sz, 4);
++
++   /* GSL_MEMFLAGS_GPUREADWRITE (0x03000000) | cache mode | ALIGN */
++   uint32_t align_shift = 12;
++   if (req_align >= (1ull << 20))
++      align_shift = 20;
++   else if (req_align >= (1ull << 16))
++      align_shift = 16;
++
++   static int cache_mode_override = -2;
++   if (cache_mode_override == -2) {
++      const char *env = getenv("TU_GSL_CACHE_MODE");
++      cache_mode_override = (env && env[0]) ? atoi(env) : -1;
++   }
++
++   int cache_mode = cache_mode_override;
++   if (cache_mode < 0) {
++      /* Split cache mode by Vulkan memory properties:
++       * HOST_CACHED allocations (WSI linear swapchain, CPU readbacks) keep
++       * IOCOHERENT | WRITEBACK for fast CPU reads, whereas pure GPU resources
++       * avoid I/O-coherency snooping overhead on memory bandwidth. */
++      cache_mode = (mem_property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? 3 : 0;
++   }
++
++   uint64_t cache_flags = 0;
++   if (cache_mode == 1)
++      cache_flags = 0x08000000ull; /* WRITEBACK */
++   else if (cache_mode == 2)
++      cache_flags = 0x80000000ull; /* IOCOHERENT */
++   else if (cache_mode >= 3)
++      cache_flags = 0x88000000ull; /* IOCOHERENT | WRITEBACK */
++
++   static uint64_t gpu_flags_base = 0;
++   static bool gpu_flags_checked = false;
++   if (!gpu_flags_checked) {
++      const char *env = getenv("TU_GSL_GPU_FLAGS");
++      gpu_flags_base = (env && env[0]) ? strtoull(env, NULL, 0) : 0x03000000ull;
++      gpu_flags_checked = true;
++   }
++
++   uint64_t gsl_flags = gpu_flags_base | cache_flags | ((uint64_t)align_shift << 16);
++
++   int32_t rc = g_gsl.memory_alloc_pure_64(aligned_size, gsl_flags, memdesc);
++   if (rc != 0) {
++      free(priv);
++      free(out_handle);
++      free(memdesc);
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "gsl_memory_alloc_pure_64(size=%llu) failed (%d)",
++                       (unsigned long long)aligned_size, rc);
++   }
++
++   void *hostptr = NULL;
++   uint64_t gpuaddr = 0;
++   uint64_t actual_size = 0;
++   memcpy(&hostptr, memdesc + 0x00, 8);
++   memcpy(&gpuaddr, memdesc + 0x08, 8);
++   memcpy(&actual_size, memdesc + 0x10, 8);
++   if (actual_size == 0)
++      actual_size = aligned_size;
++
++   uint32_t bo_id = p_atomic_fetch_add(&g_next_bo_id, 1);
++   struct tu_bo *bo = tu_device_lookup_bo(dev, bo_id);
++   assert(bo && bo->gem_handle == 0);
++
++   *bo = (struct tu_bo){
++      .gem_handle = bo_id,
++      .size = actual_size,
++      .iova = gpuaddr,
++      .map = hostptr,
++      .name = tu_debug_bos_add(dev, actual_size, name),
++      .refcnt = 1,
++      .gsl_memdesc = memdesc,
++      .gsl_priv = priv,
++      .gsl_handle_ptr = out_handle,
++      .gsl_handle = *out_handle,
++      .never_unmap = true,
++      .base = base,
++      .unique_id = (uint64_t)(*out_handle),
++   };
++
++   if (gsl_pm4_stats_enabled())
++      pm4_record_bo(gpuaddr, hostptr, actual_size);
++   tu_dump_bo_init(dev, bo);
++   *out_bo = bo;
++
++   TU_RMV(bo_allocate, dev, bo);
++   if (flags & TU_BO_ALLOC_INTERNAL_RESOURCE) {
++      TU_RMV(internal_resource_create, dev, bo);
++      TU_RMV(resource_name, dev, bo, name);
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++gsl_bo_init_dmabuf(struct tu_device *dev, struct tu_bo **out_bo,
++                   uint64_t size, uint64_t align,
++                   enum tu_bo_alloc_flags flags, int prime_fd)
++{
++   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++static int
++gsl_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
++{
++   return -1;
++}
++
++static VkResult
++gsl_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
++{
++   if (bo->map && (placed_addr == NULL || placed_addr == bo->map))
++      return VK_SUCCESS;
++   return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++}
++
++static void
++gsl_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo)
++{
++}
++
++static void
++gsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++{
++   assert(bo->gem_handle);
++
++   if (!p_atomic_dec_zero(&bo->refcnt))
++      return;
++
++   tu_debug_bos_del(dev, bo);
++   tu_dump_bo_del(dev, bo);
++   TU_RMV(bo_destroy, dev, bo);
++
++   void *memdesc = bo->gsl_memdesc;
++   void *priv = bo->gsl_priv;
++   void *handle_ptr = bo->gsl_handle_ptr;
++
++   memset(bo, 0, sizeof(*bo));
++
++   if (memdesc) {
++      g_gsl.memory_free_pure(memdesc);
++      free(memdesc);
++   }
++   free(handle_ptr);
++   free(priv);
++}
++
++/* ==================== Command Submission ==================== */
++
++struct tu_gsl_cmd_entry {
++   const struct tu_bo *bo;
++   uint64_t offset;
++   uint32_t size;
++};
++
++struct tu_gsl_queue_submit {
++   struct util_dynarray entries;
++};
++
++static void *
++gsl_submit_create(struct tu_device *device)
++{
++   struct tu_gsl_queue_submit *submit = static_cast<struct tu_gsl_queue_submit *>(
++      vk_zalloc(&device->vk.alloc, sizeof(*submit), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
++   if (submit)
++      util_dynarray_init(&submit->entries, NULL);
++   return submit;
++}
++
++static void
++gsl_submit_finish(struct tu_device *device, void *_submit)
++{
++   struct tu_gsl_queue_submit *submit = static_cast<struct tu_gsl_queue_submit *>(_submit);
++   util_dynarray_fini(&submit->entries);
++   vk_free(&device->vk.alloc, submit);
++}
++
++static void
++gsl_submit_add_entries(struct tu_device *device, void *_submit,
++                       struct tu_cs_entry *entries, unsigned num_entries)
++{
++   struct tu_gsl_queue_submit *submit = static_cast<struct tu_gsl_queue_submit *>(_submit);
++   struct tu_gsl_cmd_entry *dst = static_cast<struct tu_gsl_cmd_entry *>(
++      util_dynarray_grow(&submit->entries, struct tu_gsl_cmd_entry, num_entries));
++   for (unsigned i = 0; i < num_entries; i++) {
++      dst[i].bo = entries[i].bo;
++      dst[i].offset = entries[i].offset;
++      dst[i].size = entries[i].size;
++   }
++}
++
++static void
++gsl_submit_add_bind(struct tu_device *device, void *_submit,
++                    struct tu_sparse_vma *vma, uint64_t vma_offset,
++                    struct tu_bo *bo, uint64_t bo_offset, uint64_t size)
++{
++}
++
++static VkResult
++gsl_queue_submit(struct tu_queue *queue, void *_submit,
++                 struct vk_sync_wait *waits, uint32_t wait_count,
++                 struct vk_sync_signal *signals, uint32_t signal_count,
++                 struct tu_u_trace_submission_data *u_trace_submission_data)
++{
++   struct tu_gsl_queue_submit *submit = static_cast<struct tu_gsl_queue_submit *>(_submit);
++
++   /* Wait on dependencies from other queues (or all waits if empty submit) */
++   unsigned num_entries = util_dynarray_num_elements(&submit->entries, struct tu_gsl_cmd_entry);
++   for (uint32_t i = 0; i < wait_count; i++) {
++      struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
++      if (s->syncobj.state == GSL_SYNCOBJ_STATE_TS) {
++         if (num_entries == 0 || s->syncobj.queue != queue) {
++            gsl_syncobj_wait(&s->syncobj, UINT64_MAX);
++         }
++      }
++   }
++
++   if (num_entries == 0) {
++      if (gsl_frame_stats_enabled()) {
++         __atomic_fetch_add(&g_stat_empty_submits, 1, __ATOMIC_RELAXED);
++         gsl_stats_maybe_report();
++      }
++      uint32_t last_ts = (uint32_t)p_atomic_read(&queue->fence);
++      gsl_trace("submit(0) ctx=%u waits=%u sigs=%u last_ts=%u",
++                queue->msm_queue_id, wait_count, signal_count, last_ts);
++      for (uint32_t i = 0; i < signal_count; i++) {
++         struct vk_gsl_syncobj *s = container_of(signals[i].sync, struct vk_gsl_syncobj, vk);
++         if (last_ts != 0 && last_ts != 0xFFFFFFFFu) {
++            s->syncobj.queue = queue;
++            s->syncobj.timestamp = last_ts;
++            __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_TS, __ATOMIC_RELEASE);
++         } else {
++            s->syncobj.queue = NULL;
++            s->syncobj.timestamp = 0;
++            __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_SIGNALED, __ATOMIC_RELEASE);
++         }
++      }
++      return VK_SUCCESS;
++   }
++
++   struct tu_gsl_cmd_entry *entries =
++      static_cast<struct tu_gsl_cmd_entry *>(submit->entries.data);
++   struct gsl_priv_cmd_data priv_cmd = { NULL, 0, 0 };
++   uint32_t timestamp = 0;
++
++   /* Count non-empty IB1 entries and total byte size */
++   unsigned non_empty = 0;
++   unsigned single_idx = 0;
++   uint64_t total_size = 0;
++   for (unsigned i = 0; i < num_entries; i++) {
++      if (entries[i].size > 0) {
++         non_empty++;
++         single_idx = i;
++         total_size += entries[i].size;
++      }
++   }
++
++   if (non_empty == 0) {
++      uint32_t last_ts = (uint32_t)p_atomic_read(&queue->fence);
++      gsl_trace("submit(empty) ctx=%u waits=%u sigs=%u last_ts=%u",
++                queue->msm_queue_id, wait_count, signal_count, last_ts);
++      for (uint32_t i = 0; i < signal_count; i++) {
++         struct vk_gsl_syncobj *s = container_of(signals[i].sync, struct vk_gsl_syncobj, vk);
++         if (last_ts != 0 && last_ts != 0xFFFFFFFFu) {
++            s->syncobj.queue = queue;
++            s->syncobj.timestamp = last_ts;
++            __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_TS, __ATOMIC_RELEASE);
++         } else {
++            s->syncobj.queue = NULL;
++            s->syncobj.timestamp = 0;
++            __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_SIGNALED, __ATOMIC_RELEASE);
++         }
++      }
++      return VK_SUCCESS;
++   }
++
++   if (non_empty == 1) {
++      /* Zero-copy fast path: single contiguous IB1 */
++      uint8_t md_view[0x100];
++      memcpy(md_view, entries[single_idx].bo->gsl_memdesc, sizeof(md_view));
++      uint64_t ib_gpuaddr = entries[single_idx].bo->iova + entries[single_idx].offset;
++      uint64_t ib_size = entries[single_idx].size;
++      memcpy(md_view + 0x08, &ib_gpuaddr, 8);
++      memcpy(md_view + 0x10, &ib_size, 8);
++
++      struct gsl_cmd_buf_obj ib_obj = {
++         .memdesc = md_view,
++         .sizedwords = entries[single_idx].size / 4,
++         .offset = 0,
++         .flags = 0,
++      };
++
++      int64_t pm0 = gsl_pm4_stats_enabled() ? os_time_get_nano() : 0;
++      int64_t st0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
++      int32_t rc = g_gsl.command_issueib_with_alloc_list(
++         g_gsl.devhandle, queue->msm_queue_id,
++         &ib_obj, 1, NULL, 0, &timestamp, 0, 0, &priv_cmd);
++      if (st0) {
++         __atomic_fetch_add(&g_stat_submits, 1, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_ib_bytes, ib_size, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_issueib_ns, (uint64_t)(os_time_get_nano() - st0), __ATOMIC_RELAXED);
++         gsl_stats_maybe_report();
++      }
++      if (rc == 0 && pm0 && entries[single_idx].bo->map) {
++         const uint32_t *p = reinterpret_cast<const uint32_t *>(
++            static_cast<const uint8_t *>(entries[single_idx].bo->map) + entries[single_idx].offset);
++         pm4_maybe_dump_submit(p, (uint32_t)(ib_size / 4), queue->msm_queue_id, timestamp, pm0);
++      }
++      gsl_trace("submit(1) ctx=%u sz=%llu waits=%u sigs=%u -> rc=%d ts=%u",
++                queue->msm_queue_id, (unsigned long long)ib_size, wait_count, signal_count, rc, timestamp);
++      if (rc != 0) {
++         return vk_device_set_lost(&queue->device->vk,
++                                   "gsl_command_issueib_with_alloc_list failed (%d)", rc);
++      }
++   } else {
++      /*
++       * Windows WDDM D3DKMTSubmitCommand submits one contiguous IB1 per call.
++       * Coalesce multiple Turnip IB1 CS chunks into a per-queue staging ringbuffer
++       * so multi-chunk command buffers (e.g., GMEM multi-RP frames) submit atomically
++       * without preemption boundaries splitting a render pass.
++       */
++      struct gsl_ib_ring *ring = gsl_get_ring(queue->msm_queue_id);
++      if (!ring || !gsl_ring_ensure(ring, total_size)) {
++         return vk_device_set_lost(&queue->device->vk,
++                                   "gsl staging IB1 ring allocation failed (size=%llu)",
++                                   (unsigned long long)total_size);
++      }
++
++      if (ring->offset + total_size > ring->size) {
++         if (ring->wrap_ts)
++            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->wrap_ts, UINT64_MAX);
++         ring->wrap_ts = ring->last_ts;
++         ring->offset = 0;
++      }
++
++      int64_t ct0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
++      uint64_t dst_off = ring->offset;
++      uint8_t *dst_ptr = ring->hostptr + dst_off;
++      for (unsigned i = 0; i < num_entries; i++) {
++         if (entries[i].size == 0)
++            continue;
++         const uint8_t *src_ptr = static_cast<const uint8_t *>(entries[i].bo->map) + entries[i].offset;
++         memcpy(dst_ptr, src_ptr, entries[i].size);
++         dst_ptr += entries[i].size;
++      }
++      int64_t ct1 = ct0 ? os_time_get_nano() : 0;
++
++      uint8_t md_view[0x100];
++      memcpy(md_view, ring->memdesc, sizeof(md_view));
++      uint64_t ib_gpuaddr = ring->gpuaddr + dst_off;
++      memcpy(md_view + 0x08, &ib_gpuaddr, 8);
++      memcpy(md_view + 0x10, &total_size, 8);
++
++      struct gsl_cmd_buf_obj ib_obj = {
++         .memdesc = md_view,
++         .sizedwords = total_size / 4,
++         .offset = 0,
++         .flags = 0,
++      };
++
++      int64_t pm0 = gsl_pm4_stats_enabled() ? os_time_get_nano() : 0;
++      int32_t rc = g_gsl.command_issueib_with_alloc_list(
++         g_gsl.devhandle, queue->msm_queue_id,
++         &ib_obj, 1, NULL, 0, &timestamp, 0, 0, &priv_cmd);
++      if (ct0) {
++         __atomic_fetch_add(&g_stat_submits, 1, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_ib_bytes, total_size, __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_copy_ns, (uint64_t)(ct1 - ct0), __ATOMIC_RELAXED);
++         __atomic_fetch_add(&g_stat_issueib_ns, (uint64_t)(os_time_get_nano() - ct1), __ATOMIC_RELAXED);
++         gsl_stats_maybe_report();
++      }
++      if (rc == 0 && pm0)
++         pm4_maybe_dump_submit(reinterpret_cast<const uint32_t *>(ring->hostptr + dst_off),
++                               (uint32_t)(total_size / 4), queue->msm_queue_id, timestamp, pm0);
++      gsl_trace("submit(%u) ctx=%u sz=%llu waits=%u sigs=%u -> rc=%d ts=%u",
++                non_empty, queue->msm_queue_id, (unsigned long long)total_size, wait_count, signal_count, rc, timestamp);
++      if (rc != 0) {
++         return vk_device_set_lost(&queue->device->vk,
++                                   "gsl_command_issueib_with_alloc_list(coalesced) failed (%d)", rc);
++      }
++
++      ring->offset = align64(dst_off + total_size, 64);
++      ring->last_ts = timestamp;
++      if (ring->wrap_ts == 0)
++         ring->wrap_ts = timestamp;
++   }
++
++   struct gsl_ib_ring *sub_ring = gsl_get_ring(queue->msm_queue_id);
++   if (sub_ring)
++      __atomic_store_n(&sub_ring->has_submitted, true, __ATOMIC_RELEASE);
++
++   p_atomic_set(&queue->fence, (int)timestamp);
++
++   for (uint32_t i = 0; i < signal_count; i++) {
++      struct vk_gsl_syncobj *s = container_of(signals[i].sync, struct vk_gsl_syncobj, vk);
++      s->syncobj.queue = queue;
++      s->syncobj.timestamp = timestamp;
++      __atomic_store_n(&s->syncobj.state, GSL_SYNCOBJ_STATE_TS, __ATOMIC_RELEASE);
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++gsl_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
++{
++   uint64_t abs_ns = (timeout_ns == 0)
++                        ? 0
++                        : ((timeout_ns == UINT64_MAX)
++                              ? UINT64_MAX
++                              : (uint64_t)os_time_get_nano() + timeout_ns);
++   return gsl_wait_ts(queue, fence, abs_ns);
++}
++
++static VkResult
++gsl_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
++                    struct tu_sparse_vma *out_vma, uint64_t *out_iova,
++                    enum tu_sparse_vma_flags flags, uint64_t size,
++                    uint64_t align, uint64_t client_iova)
++{
++   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++static void
++gsl_sparse_vma_finish(struct tu_device *device, struct tu_sparse_vma *vma)
++{
++}
++
++static const struct tu_knl gsl_knl_funcs = {
++   .name = "gsl",
++   .device_init = gsl_device_init,
++   .device_finish = gsl_device_finish,
++   .device_get_gpu_timestamp = gsl_device_get_gpu_timestamp,
++   .device_get_suspend_count = gsl_device_get_suspend_count,
++   .device_check_status = gsl_device_check_status,
++   .submitqueue_new = gsl_submitqueue_new,
++   .submitqueue_close = gsl_submitqueue_close,
++   .bo_init = gsl_bo_init,
++   .bo_init_dmabuf = gsl_bo_init_dmabuf,
++   .bo_export_dmabuf = gsl_bo_export_dmabuf,
++   .bo_map = gsl_bo_map,
++   .bo_allow_dump = gsl_bo_allow_dump,
++   .bo_finish = gsl_bo_finish,
++   .submit_create = gsl_submit_create,
++   .submit_finish = gsl_submit_finish,
++   .submit_add_entries = gsl_submit_add_entries,
++   .submit_add_bind = gsl_submit_add_bind,
++   .queue_submit = gsl_queue_submit,
++   .queue_wait_fence = gsl_queue_wait_fence,
++   .sparse_vma_init = gsl_sparse_vma_init,
++   .sparse_vma_finish = gsl_sparse_vma_finish,
++};
++
++VkResult
++tu_knl_gsl_load(struct tu_instance *instance)
++{
++   if (!gsl_ensure_loaded())
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   uint8_t devinfo_ext[256] = { 0 };
++   if (g_gsl.device_getinfo_ext(g_gsl.devhandle, devinfo_ext) != 0) {
++      return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                       "gsl_device_getinfo_ext failed");
++   }
++
++   uint32_t chip_id = 0;
++   uint64_t gmem_base = 0;
++   uint32_t gmem_size = 0;
++   uint32_t highest_bank_bit = 0;
++   memcpy(&chip_id, devinfo_ext + 0x04, 4);
++   memcpy(&gmem_base, devinfo_ext + 0x10, 8);
++   memcpy(&gmem_size, devinfo_ext + 0x18, 4);
++   memcpy(&highest_bank_bit, devinfo_ext + 0x44, 4);
++
++   if (gmem_size == 0)
++      gmem_size = 0x00400000; /* 4 MB default for Adreno 690 */
++   /* Do NOT override gmem_base == 0: qcdxkm8280.sys maps 4 MB GMEM at 0x0. */
++   if (highest_bank_bit < 13 || highest_bank_bit > 18)
++      highest_bank_bit = 16; /* Adreno 690 / SC8280XP default */
++
++   struct tu_physical_device *device = static_cast<struct tu_physical_device *>(
++      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE));
++   if (!device)
++      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   device->instance = instance;
++   device->master_fd = -1;
++   device->local_fd = -1;
++   device->kgsl_dma_fd = -1;
++
++   device->dev_id.gpu_id =
++      ((chip_id >> 24) & 0xff) * 100 +
++      ((chip_id >> 16) & 0xff) * 10 +
++      ((chip_id >>  8) & 0xff);
++   device->dev_id.chip_id = chip_id;
++   device->gmem_size = (uint32_t)debug_get_num_option("TU_GMEM", gmem_size);
++   device->gmem_base = (uint64_t)debug_get_num_option("TU_GMEM_BASE", (int64_t)gmem_base);
++   device->uche_trap_base = 0x1fffffffff000ull;
++
++   device->has_raytracing = false;
++   device->submitqueue_priority_count = 1;
++
++   device->timeline_type = vk_sync_timeline_get_type(&vk_gsl_sync_type);
++   device->sync_types[0] = &vk_gsl_sync_type;
++   device->sync_types[1] = &device->timeline_type.sync;
++   device->sync_types[2] = NULL;
++
++   device->heap.size = tu_get_system_heap_size(device);
++   device->heap.used = 0;
++   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
++
++   device->has_set_iova = false;
++   device->has_iova_align = true;
++   device->has_cached_coherent_memory = true;
++   device->has_cached_non_coherent_memory = false;
++   device->has_sparse = false;
++   device->has_sparse_prr = false;
++   device->has_lazy_bos = false;
++   device->va_start = 0x100000000ull;
++   device->va_size = 1ull << 36;
++   device->has_preemption = true;
++   device->is_perf_cntr_selectable = false;
++
++   /* Adreno 690 (SC8280XP) UBWC 4.0 parameters */
++   device->ubwc_config.highest_bank_bit = highest_bank_bit;
++   device->ubwc_config.bank_swizzle_levels = 0x6;
++   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
++
++   /* Query real DXGI AdapterLuid for Qualcomm Adreno GPU */
++   {
++      HMODULE dxgi_mod = LoadLibraryA("dxgi.dll");
++      if (dxgi_mod) {
++         typedef HRESULT (WINAPI *PFN_CreateDXGIFactory1)(REFIID, void **);
++         PFN_CreateDXGIFactory1 pCreateDXGIFactory1 =
++            (PFN_CreateDXGIFactory1)GetProcAddress(dxgi_mod, "CreateDXGIFactory1");
++         IDXGIFactory1 *factory = NULL;
++         static const GUID kIID_IDXGIFactory1 =
++            { 0x770aae78, 0xf26f, 0x4dba, { 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 } };
++         if (pCreateDXGIFactory1 &&
++             SUCCEEDED(pCreateDXGIFactory1(kIID_IDXGIFactory1, (void **)&factory)) &&
++             factory) {
++            IDXGIAdapter1 *adapter = NULL;
++            for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
++               DXGI_ADAPTER_DESC1 desc;
++               if (SUCCEEDED(adapter->GetDesc1(&desc))) {
++                  if (desc.VendorId == 0x4D4F4351u || desc.VendorId == 0x5143u) {
++                     memcpy(device->device_luid, &desc.AdapterLuid, VK_LUID_SIZE);
++                     device->has_device_luid = true;
++                     adapter->Release();
++                     break;
++                  }
++               }
++               adapter->Release();
++            }
++            factory->Release();
++         }
++         FreeLibrary(dxgi_mod);
++      }
++   }
++
++   instance->knl = &gsl_knl_funcs;
++
++   VkResult result = tu_physical_device_init(device, instance);
++   if (result != VK_SUCCESS) {
++      vk_free(&instance->vk.alloc, device);
++      return result;
++   }
++
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 1ae27c2..30e54e9 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -1520,8 +1520,14 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+     * enable LRZ write.  But this would cause early-z/lrz to discard
+     * fragments from draw A which should be visible due to draw B.
+     */
++   static int force_no_cons_lrz = -1;
++   if (force_no_cons_lrz < 0)
++      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", true) ? 1 : 0;
++   bool no_cons_lrz = cmd->device->instance->drirc.misc.disable_conservative_lrz ||
++                      force_no_cons_lrz == 1;
++
+    if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
+-       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
++       z_write_enable && !no_cons_lrz) {
+       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
+    }
+ 
+@@ -1530,7 +1536,7 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+     * of them, but also has color attachments.
+     */
+    if (blend_status == TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED &&
+-       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
++       z_write_enable && !no_cons_lrz) {
+       if (cmd->state.lrz.color_written_with_z_test) {
+          tu_lrz_disable_write_for_rp(cmd, "Depth write + no color writes");
+       }
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index f220400..ebba3e6 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2343,7 +2343,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+          }
+ 
+          for (unsigned i = 0; i < MAX_SETS; i++) {
+-            if (shaders[stage]->dynamic_descriptor_sizes[i] >= 0) {
++            if (variants[stage] && shaders[stage]->dynamic_descriptor_sizes[i] >= 0) {
+                dynamic_descriptor_sizes[i] =
+                   shaders[stage]->dynamic_descriptor_sizes[i];
+             }
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index c285eac..9ceb5a9 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -443,8 +443,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ 
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return result;
++   }
+ 
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 48c9bdf..a40898e 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2180,13 +2180,22 @@ tu6_emit_xs(struct tu_crb &crb,
+ 
+    enum a6xx_threadsize thrsz =
+       xs->info.double_threadsize ? THREAD128 : THREAD64;
++   static int ep_ps_only = -1;
++   if (ep_ps_only < 0) {
++      const char *e = getenv("TU_EARLY_PREAMBLE_PS");
++      const char *ea = getenv("TU_EARLY_PREAMBLE");
++      ep_ps_only = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) :
++                   ((ea && ea[0] && atoi(ea) != 0) ? 0 : 1);
++   }
++   bool use_ep = xs->early_preamble &&
++                 (!ep_ps_only || stage == MESA_SHADER_FRAGMENT);
+    switch (stage) {
+    case MESA_SHADER_VERTEX:
+       crb.add(A6XX_SP_VS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
+                                 .fullregfootprint = xs->info.max_reg + 1,
+                                 .branchstack = ir3_shader_branchstack_hw(xs),
+                                 .mergedregs = xs->mergedregs,
+-                                .earlypreamble = xs->early_preamble, ));
++                                .earlypreamble = use_ep, ));
+       crb.add(A6XX_SP_VS_INSTR_SIZE(xs->instrlen));
+       crb.add(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0));
+       crb.add(A6XX_SP_VS_BASE(.qword = binary_iova));
+@@ -2205,7 +2214,7 @@ tu6_emit_xs(struct tu_crb &crb,
+       crb.add(A6XX_SP_HS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
+                                 .fullregfootprint = xs->info.max_reg + 1,
+                                 .branchstack = ir3_shader_branchstack_hw(xs),
+-                                .earlypreamble = xs->early_preamble, ));
++                                .earlypreamble = use_ep, ));
+       crb.add(A6XX_SP_HS_INSTR_SIZE(xs->instrlen));
+       crb.add(A6XX_SP_HS_PROGRAM_COUNTER_OFFSET(0));
+       crb.add(A6XX_SP_HS_BASE(.qword = binary_iova));
+@@ -2225,7 +2234,7 @@ tu6_emit_xs(struct tu_crb &crb,
+       crb.add(A6XX_SP_DS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
+                                 .fullregfootprint = xs->info.max_reg + 1,
+                                 .branchstack = ir3_shader_branchstack_hw(xs),
+-                                .earlypreamble = xs->early_preamble, ));
++                                .earlypreamble = use_ep, ));
+       crb.add(A6XX_SP_DS_INSTR_SIZE(xs->instrlen));
+       crb.add(A6XX_SP_DS_PROGRAM_COUNTER_OFFSET(0));
+       crb.add(A6XX_SP_DS_BASE(.qword = binary_iova));
+@@ -2244,7 +2253,7 @@ tu6_emit_xs(struct tu_crb &crb,
+       crb.add(A6XX_SP_GS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
+                                 .fullregfootprint = xs->info.max_reg + 1,
+                                 .branchstack = ir3_shader_branchstack_hw(xs),
+-                                .earlypreamble = xs->early_preamble, ));
++                                .earlypreamble = use_ep, ));
+       crb.add(A6XX_SP_GS_INSTR_SIZE(xs->instrlen));
+       crb.add(A6XX_SP_GS_PROGRAM_COUNTER_OFFSET(0));
+       crb.add(A6XX_SP_GS_BASE(.qword = binary_iova));
+@@ -2269,7 +2278,7 @@ tu6_emit_xs(struct tu_crb &crb,
+              * https://gitlab.freedesktop.org/anholt/mesa/-/commits/tu-inout-reg
+              */
+             .inoutregoverlap = true, .pixlodenable = xs->need_pixlod,
+-            .earlypreamble = xs->early_preamble,
++            .earlypreamble = use_ep,
+             .mergedregs = xs->mergedregs, ));
+       if (CHIP >= A8XX) {
+          crb.add(RB_PS_CNTL(CHIP,
+@@ -2301,7 +2310,7 @@ tu6_emit_xs(struct tu_crb &crb,
+                                 .branchstack = ir3_shader_branchstack_hw(xs),
+                                 .threadsize = thrsz,
+                                 .computerrmodeen = xs->cs.round_robin_mode,
+-                                .earlypreamble = xs->early_preamble,
++                                .earlypreamble = use_ep,
+                                 .mergedregs = xs->mergedregs, ));
+       crb.add(A6XX_SP_CS_INSTR_SIZE(xs->instrlen));
+       crb.add(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0));
+@@ -3244,10 +3253,10 @@ tu_upload_shader(struct tu_device *dev,
+          size += vpc_size;
+    }
+ 
+-   pthread_mutex_lock(&dev->pipeline_mutex);
++   mtx_lock(&dev->pipeline_mutex);
+    VkResult result = tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc,
+                                           size * 4, 128);
+-   pthread_mutex_unlock(&dev->pipeline_mutex);
++   mtx_unlock(&dev->pipeline_mutex);
+ 
+    if (result != VK_SUCCESS)
+       return result;
+@@ -3283,9 +3292,9 @@ tu_upload_shader(struct tu_device *dev,
+ 
+    result = tu_setup_pvtmem(dev, shader, &pvtmem_config, pvtmem_size, per_wave);
+    if (result != VK_SUCCESS) {
+-      pthread_mutex_lock(&dev->pipeline_mutex);
++      mtx_lock(&dev->pipeline_mutex);
+       tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+-      pthread_mutex_unlock(&dev->pipeline_mutex);
++      mtx_unlock(&dev->pipeline_mutex);
+       return result;
+    }
+ 
+@@ -4140,10 +4149,10 @@ tu_empty_shader_create(struct tu_device *dev,
+    if (!shader)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   pthread_mutex_lock(&dev->pipeline_mutex);
++   mtx_lock(&dev->pipeline_mutex);
+    VkResult result = tu_suballoc_bo_alloc(&shader->bo, &dev->pipeline_suballoc,
+                                           32 * 4, 128);
+-   pthread_mutex_unlock(&dev->pipeline_mutex);
++   mtx_unlock(&dev->pipeline_mutex);
+ 
+    if (result != VK_SUCCESS) {
+       vk_free(&dev->vk.alloc, shader);
+@@ -4254,9 +4263,9 @@ tu_shader_destroy(struct tu_device *dev,
+    tu_cs_finish(&shader->cs);
+    TU_RMV(resource_destroy, dev, &shader->bo);
+ 
+-   pthread_mutex_lock(&dev->pipeline_mutex);
++   mtx_lock(&dev->pipeline_mutex);
+    tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
+-   pthread_mutex_unlock(&dev->pipeline_mutex);
++   mtx_unlock(&dev->pipeline_mutex);
+ 
+    if (shader->pvtmem_bo)
+       tu_bo_finish(dev, shader->pvtmem_bo);
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 76e4f4a..715b8df 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -129,7 +129,12 @@ tu_env_deinit(void)
+ static void
+ tu_env_init_once(void)
+ {
+-   tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
++   const char *debug_env = os_get_option("TU_DEBUG");
++   tu_env.start_debug = tu_env.debug = parse_debug_string(debug_env, tu_debug_options);
++#ifdef _WIN32
++   if (!debug_env)
++      tu_env.start_debug = tu_env.debug = TU_DEBUG_SYSMEM;
++#endif
+ 
+    if (TU_DEBUG(STARTUP))
+       mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());
+@@ -601,7 +606,11 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
+    pthread_mutex_lock(&device->submit_mutex);
+ 
+    struct timespec current_time;
++#ifdef _WIN32
++   timespec_get(&current_time, TIME_UTC);
++#else
+    clock_gettime(CLOCK_MONOTONIC, &current_time);
++#endif
+ 
+    if (timespec_sub_to_nsec(&current_time, &last_time) > 1000 * 1000 * 1000) {
+       last_time = current_time;
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 4db6d5e..b08a3bf 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -11,7 +11,9 @@
+ #include "drm-uapi/drm_fourcc.h"
+ 
+ #include "vk_util.h"
++#ifdef HAVE_LIBDRM
+ #include "wsi_common_drm.h"
++#endif
+ 
+ #include "tu_device.h"
+ 
+@@ -38,7 +40,11 @@ tu_wsi_init(struct tu_physical_device *physical_device)
+ {
+    VkResult result;
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   const struct wsi_device_options options = { .sw_device = true };
++#else
+    const struct wsi_device_options options = { .sw_device = false };
++#endif
+    result = wsi_device_init(&physical_device->wsi_device,
+                             tu_physical_device_to_handle(physical_device),
+                             tu_wsi_proc_addr,
+@@ -49,9 +55,14 @@ tu_wsi_init(struct tu_physical_device *physical_device)
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef VK_USE_PLATFORM_WIN32_KHR
++   const char *tiled_env = getenv("TU_WSI_TILED");
++   physical_device->wsi_device.wants_linear = (tiled_env && tiled_env[0] == '0');
++#else
+    physical_device->wsi_device.supports_modifiers = true;
+    physical_device->wsi_device.can_present_on_device =
+       tu_wsi_can_present_on_device;
++#endif
+ 
+    physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 
+diff --git a/src/util/u_atomic.h b/src/util/u_atomic.h
+index ad92dca..ff62935 100644
+--- a/src/util/u_atomic.h
++++ b/src/util/u_atomic.h
+@@ -22,9 +22,9 @@
+  */
+ #if defined(__sun)
+ #define PIPE_ATOMIC_OS_SOLARIS
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) && !defined(__clang__)
+ #define PIPE_ATOMIC_MSVC_INTRINSIC
+-#elif defined(__GNUC__)
++#elif defined(__GNUC__) || defined(__clang__)
+ #define PIPE_ATOMIC_GCC_INTRINSIC
+ #else
+ #error "Unsupported platform"
+diff --git a/src/util/u_math.c b/src/util/u_math.c
+index 5683766..a4f9a47 100644
+--- a/src/util/u_math.c
++++ b/src/util/u_math.c
+@@ -100,7 +100,7 @@ util_fpstate_get(void)
+    {
+ #ifdef HAVE___BUILTIN_AARCH64_GET_FPCR
+       fpstate = (unsigned)__builtin_aarch64_get_fpcr();
+-#elif DETECT_CC_MSVC
++#elif DETECT_CC_MSVC && !defined(__clang__)
+       fpstate = (unsigned)_ReadStatusReg(ARM64_FPCR);
+ #else
+       uint64_t fpcr;
+@@ -169,7 +169,7 @@ util_fpstate_set(unsigned fpstate)
+    {
+ #ifdef HAVE___BUILTIN_AARCH64_SET_FPCR
+       __builtin_aarch64_set_fpcr(fpstate);
+-#elif DETECT_CC_MSVC
++#elif DETECT_CC_MSVC && !defined(__clang__)
+       _WriteStatusReg(ARM64_FPCR, fpstate);
+ #else
+       uint64_t fpcr = fpstate;
+diff --git a/src/util/u_queue.c b/src/util/u_queue.c
+index 90a62a9..f933c41 100644
+--- a/src/util/u_queue.c
++++ b/src/util/u_queue.c
+@@ -530,8 +530,7 @@ static void
+ util_queue_finish_execute(void *data, void *gdata, int num_thread)
+ {
+    util_barrier *barrier = data;
+-   if (util_barrier_wait(barrier))
+-      util_barrier_destroy(barrier);
++   util_barrier_wait(barrier);
+ }
+ 
+ void
+@@ -744,6 +743,7 @@ util_queue_finish(struct util_queue *queue)
+       util_queue_fence_wait(&fences[i]);
+       util_queue_fence_destroy(&fences[i]);
+    }
++   util_barrier_destroy(&barrier);
+    simple_mtx_unlock(&queue->finish_lock);
+ 
+    free(fences);
+diff --git a/src/util/u_thread.c b/src/util/u_thread.c
+index d1cf085..8771b71 100644
+--- a/src/util/u_thread.c
++++ b/src/util/u_thread.c
+@@ -233,6 +233,8 @@ void util_barrier_destroy(util_barrier *barrier)
+ 
+ bool util_barrier_wait(util_barrier *barrier)
+ {
++   bool ret;
++
+    mtx_lock(&barrier->mutex);
+ 
+    assert(barrier->waiters < barrier->count);
+@@ -244,15 +246,17 @@ bool util_barrier_wait(util_barrier *barrier)
+       do {
+          cnd_wait(&barrier->condvar, &barrier->mutex);
+       } while (sequence == barrier->sequence);
++      ret = false;
+    } else {
+       barrier->waiters = 0;
+       barrier->sequence++;
+       cnd_broadcast(&barrier->condvar);
++      ret = true;
+    }
+ 
+    mtx_unlock(&barrier->mutex);
+ 
+-   return true;
++   return ret;
+ }
+ 
+ #endif
+diff --git a/src/util/xxhash.h b/src/util/xxhash.h
+index 78fc2e8..be288d7 100644
+--- a/src/util/xxhash.h
++++ b/src/util/xxhash.h
+@@ -4340,7 +4340,7 @@ do { \
+ #else
+ #  if XXH_SIZE_OPT >= 1
+ #    define XXH_PREFETCH(ptr) (void)(ptr)
+-#  elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))  /* _mm_prefetch() not defined outside of x86/x64 */
++#  elif defined(_MSC_VER) && !defined(_M_ARM64EC) && (defined(_M_X64) || defined(_M_IX86))
+ #    include <mmintrin.h>   /* https://msdn.microsoft.com/fr-fr/library/84szxsww(v=vs.90).aspx */
+ #    define XXH_PREFETCH(ptr)  _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
+ #  elif defined(__GNUC__) && ( (__GNUC__ >= 4) || ( (__GNUC__ == 3) && (__GNUC_MINOR__ >= 1) ) )
+diff --git a/src/vulkan/util/vk_dispatch_table_gen.py b/src/vulkan/util/vk_dispatch_table_gen.py
+index c2776d2..d9616e1 100644
+--- a/src/vulkan/util/vk_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_dispatch_table_gen.py
+@@ -65,7 +65,7 @@ TEMPLATE_H = Template(COPYRIGHT + """\
+ extern "C" {
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__arm64ec__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void);
+ #endif
+ 
+@@ -567,7 +567,7 @@ vk_device_entrypoint_is_enabled(int index, uint32_t core_version,
+    }
+ }
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) || defined(__arm64ec__)
+ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ {
+    UNREACHABLE("Entrypoint not implemented");
+@@ -576,7 +576,7 @@ VKAPI_ATTR void VKAPI_CALL vk_entrypoint_stub(void)
+ static const void *get_function_target(const void *func)
+ {
+    const uint8_t *address = func;
+-#ifdef _M_X64
++#if defined(_M_X64) && !defined(__arm64ec__)
+    /* Incremental linking may indirect through relative jump */
+    if (*address == 0xE9)
+    {
+@@ -609,9 +609,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+     if (overwrite) {
+         memset(dispatch_table, 0, sizeof(*dispatch_table));
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+-#ifdef _MSC_VER
+-            assert(entry[i] != NULL);
+-            if (vk_function_is_stub(entry[i]))
++#if defined(_MSC_VER) || defined(__arm64ec__)
++            if (entry[i] == NULL || vk_function_is_stub(entry[i]))
+ #else
+             if (entry[i] == NULL)
+ #endif
+@@ -623,9 +622,8 @@ void vk_${type}_dispatch_table_from_entrypoints(
+     } else {
+         for (unsigned i = 0; i < ARRAY_SIZE(${type}_compaction_table); i++) {
+             unsigned disp_index = ${type}_compaction_table[i];
+-#ifdef _MSC_VER
+-            assert(entry[i] != NULL);
+-            if (disp[disp_index] == NULL && !vk_function_is_stub(entry[i]))
++#if defined(_MSC_VER) || defined(__arm64ec__)
++            if (disp[disp_index] == NULL && entry[i] != NULL && !vk_function_is_stub(entry[i]))
+ #else
+             if (disp[disp_index] == NULL)
+ #endif
+diff --git a/src/vulkan/util/vk_entrypoints_gen.py b/src/vulkan/util/vk_entrypoints_gen.py
+index 9dbe00e..629f1c8 100644
+--- a/src/vulkan/util/vk_entrypoints_gen.py
++++ b/src/vulkan/util/vk_entrypoints_gen.py
+@@ -59,7 +59,7 @@ extern "C" {
+  * On MSVC, weak symbols are not well supported, so we use the functionally
+  * equivalent /alternatename.
+  */
+-#if !defined(_MSC_VER) && defined(VK_ENTRY_USE_WEAK)
++#if (!defined(_MSC_VER) || defined(__clang__)) && defined(VK_ENTRY_USE_WEAK)
+ #define VK_ENTRY_WEAK __attribute__ ((weak))
+ #else
+ #define VK_ENTRY_WEAK
+@@ -174,7 +174,7 @@ TEMPLATE_C = Template(COPYRIGHT + """
+ #ifdef ${e.guard}
+     % endif
+     % for p in prefixes:
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) && !defined(__clang__)
+ #ifdef _M_IX86
+       % for args_size in [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 60, 104]:
+     #pragma comment(linker, "/alternatename:_${p}_${e.name}@${args_size}=_vk_entrypoint_stub@0")
+@@ -189,7 +189,7 @@ TEMPLATE_C = Template(COPYRIGHT + """
+     % if entrypoints == device_entrypoints:
+       % for v in tmpl_variants:
+     extern template
+-    VKAPI_ATTR __attribute__ ((weak)) ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
++    VKAPI_ATTR VK_ENTRY_WEAK ${e.return_type} VKAPI_CALL ${tmpl_prefix}_${e.name}${v}(${e.decl_params()});
+       % endfor
+     % endif
+ #endif
+@@ -209,7 +209,7 @@ const struct vk_${type}_entrypoint_table ${p}_${type}_entrypoints = {
+     % endif
+     .${e.name} = ${p}_${e.name},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__arm64ec__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+@@ -226,7 +226,7 @@ const struct vk_${type}_entrypoint_table ${tmpl_prefix}_${type}_entrypoints_${en
+     % endif
+     .${e.name} = ${tmpl_prefix}_${e.name}${v},
+     % if e.guard is not None:
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) || defined(__arm64ec__)
+     .${e.name} = (PFN_vkVoidFunction)vk_entrypoint_stub,
+ #endif // ${e.guard}
+     % endif
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index f40f078..15c6db7 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -1512,8 +1512,12 @@ wsi_CreateSwapchainKHR(VkDevice _device,
+ 
+    if ((pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
+        device->enabled_extensions.GOOGLE_display_timing) {
++      if (mtx_init(&swapchain->present_timing.lock, mtx_plain) != thrd_success) {
++         swapchain->destroy(swapchain, alloc);
++         *pSwapchain = VK_NULL_HANDLE;
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
+       swapchain->present_timing.active = true;
+-      mtx_init(&swapchain->present_timing.lock, 0);
+ 
+       if (swapchain->present_timing.supported_query_stages & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) {
+          for (uint32_t i = 0; i < swapchain->image_count; i++) {
+@@ -2886,7 +2890,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw && !swapchain->async_present) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 0622857..614ae88 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -36,7 +36,8 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ 
+-#include <dxgi1_4.h>
++#include <dxgi1_5.h>
++#include <d3d11.h>
+ #include <directx/d3d12.h>
+ #include <dxguids/dxguids.h>
+ 
+@@ -46,6 +47,13 @@
+ #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"      // warning: cast to pointer from integer of different size
+ #endif
+ 
++/* Inline COM IIDs to avoid static link dependencies on dxguid/d3d11 */
++static const GUID TU_IID_IDXGIDevice     = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
++static const GUID TU_IID_IDXGIAdapter    = { 0x2411e7e1, 0x12ac, 0x4ccf, { 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0 } };
++static const GUID TU_IID_IDXGIFactory2   = { 0x50c83a1c, 0xe072, 0x4c48, { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } };
++static const GUID TU_IID_IDXGIFactory5   = { 0x7632e1f5, 0xee65, 0x4dca, { 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d } };
++static const GUID TU_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
++
+ struct wsi_win32;
+ 
+ struct wsi_win32 {
+@@ -59,6 +67,17 @@ struct wsi_win32 {
+       IDXGIFactory4 *factory;
+       IDCompositionDevice *dcomp;
+    } dxgi;
++   struct {
++      mtx_t mutex;
++      bool mutex_init;
++      bool initialized;
++      bool available;
++      bool allow_tearing;
++      HMODULE d3d11_mod;
++      ID3D11Device *device;
++      ID3D11DeviceContext *context;
++      IDXGIFactory2 *factory;
++   } d3d11;
+ };
+ 
+ enum wsi_win32_image_state {
+@@ -107,8 +126,26 @@ struct wsi_win32_swapchain {
+    uint64_t                     flip_sequence;
+    VkResult                     status;
+    VkExtent2D                 extent;
++   VkFormat                   image_format;
++   uint32_t                   created_client_w;
++   uint32_t                   created_client_h;
+    HWND wnd;
+    HDC chain_dc;
++   struct {
++      IDXGISwapChain1        *swapchain;
++      bool                    allow_tearing;
++   } d3d11;
++   struct {
++      bool                    enabled;
++      bool                    stop;
++      thrd_t                  thread;
++      mtx_t                   mutex;
++      cnd_t                   cond;
++      uint32_t                queue[16];
++      uint32_t                head;
++      uint32_t                tail;
++      uint32_t                count;
++   } present_worker;
+    struct wsi_win32_image     images[0];
+ };
+ 
+@@ -415,15 +452,11 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+                                     uint32_t* pPresentModeCount,
+                                     VkPresentModeKHR* pPresentModes)
+ {
+-   const VkPresentModeKHR *array;
+-   size_t array_size;
+-   if (wsi_device->sw || !wsi_device->win32.get_d3d12_command_queue) {
+-      array = present_modes_gdi;
+-      array_size = ARRAY_SIZE(present_modes_gdi);
+-   } else {
+-      array = present_modes_dxgi;
+-      array_size = ARRAY_SIZE(present_modes_dxgi);
+-   }
++   /* Expose IMMEDIATE, MAILBOX, and FIFO on both the native D3D11/DXGI
++    * Flip-Model path and the direct-DIB fallback path. */
++   const VkPresentModeKHR *array = present_modes_dxgi;
++   size_t array_size = ARRAY_SIZE(present_modes_dxgi);
++   (void)present_modes_gdi;
+ 
+    if (pPresentModes == NULL) {
+       *pPresentModeCount = array_size;
+@@ -558,6 +591,209 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++static bool
++wsi_win32_can_use_d3d11_dxgi(void)
++{
++   const char *env_gdi = getenv("TU_WSI_GDI");
++   if (env_gdi && env_gdi[0] == '1')
++      return false;
++
++   /* If dxgi.dll or d3d11.dll is already loaded from outside Windows System32
++    * (for example, DXVK or vkd3d-proton in the application directory), do not
++    * initialize D3D11/DXGI or we would recurse back into Vulkan. */
++   const char *mods[] = { "dxgi.dll", "d3d11.dll" };
++   for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
++      HMODULE h = GetModuleHandleA(mods[i]);
++      if (!h)
++         continue;
++      char path[MAX_PATH];
++      DWORD n = GetModuleFileNameA(h, path, MAX_PATH);
++      if (n == 0 || n >= MAX_PATH)
++         return false;
++      char lower[MAX_PATH];
++      for (DWORD k = 0; k <= n; k++)
++         lower[k] = (path[k] >= 'A' && path[k] <= 'Z') ? (char)(path[k] + 32) : path[k];
++      if (!strstr(lower, "\\windows\\system32\\") &&
++          !strstr(lower, "\\windows\\syswow64\\"))
++         return false;
++   }
++   return true;
++}
++
++static bool
++wsi_win32_ensure_d3d11_locked(struct wsi_win32 *wsi)
++{
++   if (wsi->d3d11.initialized)
++      return wsi->d3d11.available;
++
++   wsi->d3d11.initialized = true;
++   wsi->d3d11.available = false;
++
++   if (!wsi_win32_can_use_d3d11_dxgi())
++      return false;
++
++   HMODULE d3d11_mod = LoadLibraryExA("d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++   if (!d3d11_mod)
++      d3d11_mod = LoadLibraryA("d3d11.dll");
++   if (!d3d11_mod)
++      return false;
++
++   typedef HRESULT (WINAPI *PFN_D3D11_CREATE_DEVICE)(
++      IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
++      const D3D_FEATURE_LEVEL *, UINT, UINT,
++      ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
++
++   PFN_D3D11_CREATE_DEVICE pD3D11CreateDevice =
++      (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
++   if (!pD3D11CreateDevice) {
++      FreeLibrary(d3d11_mod);
++      return false;
++   }
++
++   const D3D_FEATURE_LEVEL levels[] = {
++      D3D_FEATURE_LEVEL_11_1,
++      D3D_FEATURE_LEVEL_11_0,
++      D3D_FEATURE_LEVEL_10_0,
++   };
++   ID3D11Device *dev = NULL;
++   ID3D11DeviceContext *ctx = NULL;
++   HRESULT hr = pD3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
++                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                                   levels, ARRAY_SIZE(levels), D3D11_SDK_VERSION,
++                                   &dev, NULL, &ctx);
++   if (FAILED(hr) || !dev || !ctx) {
++      if (ctx) ctx->Release();
++      if (dev) dev->Release();
++      FreeLibrary(d3d11_mod);
++      return false;
++   }
++
++   IDXGIDevice *dxgi_dev = NULL;
++   IDXGIAdapter *adapter = NULL;
++   IDXGIFactory2 *factory = NULL;
++   hr = dev->QueryInterface(TU_IID_IDXGIDevice, (void **)&dxgi_dev);
++   if (SUCCEEDED(hr) && dxgi_dev)
++      hr = dxgi_dev->GetParent(TU_IID_IDXGIAdapter, (void **)&adapter);
++   if (SUCCEEDED(hr) && adapter)
++      hr = adapter->GetParent(TU_IID_IDXGIFactory2, (void **)&factory);
++
++   if (adapter) adapter->Release();
++   if (dxgi_dev) dxgi_dev->Release();
++
++   if (FAILED(hr) || !factory) {
++      if (factory) factory->Release();
++      ctx->Release();
++      dev->Release();
++      FreeLibrary(d3d11_mod);
++      return false;
++   }
++
++   BOOL allow_tearing = FALSE;
++   IDXGIFactory5 *factory5 = NULL;
++   if (SUCCEEDED(factory->QueryInterface(TU_IID_IDXGIFactory5, (void **)&factory5)) && factory5) {
++      if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
++                                               &allow_tearing, sizeof(allow_tearing))))
++         allow_tearing = FALSE;
++      factory5->Release();
++   }
++
++   wsi->d3d11.d3d11_mod = d3d11_mod;
++   wsi->d3d11.device = dev;
++   wsi->d3d11.context = ctx;
++   wsi->d3d11.factory = factory;
++   wsi->d3d11.allow_tearing = (allow_tearing != FALSE);
++   wsi->d3d11.available = true;
++   return true;
++}
++
++static DXGI_FORMAT
++wsi_win32_vk_to_dxgi_format(VkFormat fmt)
++{
++   switch (fmt) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      return DXGI_FORMAT_B8G8R8A8_UNORM;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      return DXGI_FORMAT_R8G8B8A8_UNORM;
++   default:
++      return DXGI_FORMAT_UNKNOWN;
++   }
++}
++
++static void
++wsi_win32_try_create_d3d11_swapchain(wsi_win32_surface *surface,
++                                     struct wsi_win32 *wsi,
++                                     const VkSwapchainCreateInfoKHR *create_info,
++                                     struct wsi_win32_swapchain *chain)
++{
++   DXGI_FORMAT dxgi_fmt = wsi_win32_vk_to_dxgi_format(create_info->imageFormat);
++   if (dxgi_fmt == DXGI_FORMAT_UNKNOWN || !surface->base.hwnd)
++      return;
++
++   mtx_lock(&wsi->d3d11.mutex);
++
++   if (!wsi_win32_ensure_d3d11_locked(wsi)) {
++      mtx_unlock(&wsi->d3d11.mutex);
++      return;
++   }
++
++   /* DXGI allows only one Flip-Model swapchain per HWND at a time. If an old
++    * swapchain on this surface still holds one, release it before creating
++    * the replacement swapchain. */
++   if (surface->current_swapchain && surface->current_swapchain->d3d11.swapchain) {
++      wsi->d3d11.context->ClearState();
++      wsi->d3d11.context->Flush();
++      surface->current_swapchain->d3d11.swapchain->Release();
++      surface->current_swapchain->d3d11.swapchain = NULL;
++      surface->current_swapchain = NULL;
++   }
++
++   DXGI_SWAP_CHAIN_DESC1 desc = {};
++   desc.Width = create_info->imageExtent.width;
++   desc.Height = create_info->imageExtent.height;
++   desc.Format = dxgi_fmt;
++   desc.Stereo = FALSE;
++   desc.SampleDesc.Count = 1;
++   desc.SampleDesc.Quality = 0;
++   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++   desc.BufferCount = MAX2(2u, MIN2(create_info->minImageCount, 3u));
++   desc.Scaling = DXGI_SCALING_STRETCH;
++   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++   desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++   desc.Flags = wsi->d3d11.allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
++
++   IDXGISwapChain1 *sc = NULL;
++   HRESULT hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
++      wsi->d3d11.device, surface->base.hwnd, &desc, NULL, NULL, &sc);
++   bool tearing_ok = wsi->d3d11.allow_tearing;
++   if (FAILED(hr) && tearing_ok) {
++      desc.Flags = 0u;
++      tearing_ok = false;
++      hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
++         wsi->d3d11.device, surface->base.hwnd, &desc, NULL, NULL, &sc);
++   }
++
++   if (SUCCEEDED(hr) && sc) {
++      wsi->d3d11.factory->MakeWindowAssociation(
++         surface->base.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
++      chain->d3d11.swapchain = sc;
++      chain->d3d11.allow_tearing = tearing_ok;
++      surface->current_swapchain = chain;
++   }
++
++   mtx_unlock(&wsi->d3d11.mutex);
++
++   const char *info_env = getenv("TU_WSI_INFO");
++   if (info_env && info_env[0] == '1') {
++      fprintf(stderr, "[Turnip WSI] swapchain %ux%u mode=%d backend=%s tearing=%d\n",
++              create_info->imageExtent.width, create_info->imageExtent.height,
++              (int)chain->base.present_mode,
++              chain->d3d11.swapchain ? "D3D11-DXGI-FLIP" : "GDI-DirectDIB",
++              (int)chain->d3d11.allow_tearing);
++   }
++}
++
+ static VkResult
+ wsi_win32_image_init(VkDevice device_h,
+                      struct wsi_win32_swapchain *chain,
+@@ -574,32 +810,9 @@ wsi_win32_image_init(VkDevice device_h,
+    chain->wnd = win32_surface->hwnd;
+    image->chain = chain;
+ 
+-   if (chain->dxgi)
+-      return VK_SUCCESS;
+-
+-   chain->chain_dc = GetDC(chain->wnd);
+-   image->sw.dc = CreateCompatibleDC(chain->chain_dc);
+-   HBITMAP bmp = NULL;
+-
+-   BITMAPINFO info = { 0 };
+-   info.bmiHeader.biSize = sizeof(BITMAPINFO);
+-   info.bmiHeader.biWidth = create_info->imageExtent.width;
+-   info.bmiHeader.biHeight = -create_info->imageExtent.height;
+-   info.bmiHeader.biPlanes = 1;
+-   info.bmiHeader.biBitCount = 32;
+-   info.bmiHeader.biCompression = BI_RGB;
+-
+-   bmp = CreateDIBSection(image->sw.dc, &info, DIB_RGB_COLORS, &image->sw.ppvBits, NULL, 0);
+-   assert(bmp && image->sw.ppvBits);
+-
+-   SelectObject(image->sw.dc, bmp);
+-
+-   BITMAP header;
+-   int status = GetObject(bmp, sizeof(BITMAP), &header);
+-   (void)status;
+-   image->sw.bmp_row_pitch = header.bmWidthBytes;
+-   image->sw.bmp = bmp;
+-
++   /* Both the D3D11/DXGI Flip-Model path and the direct SetDIBitsToDevice
++    * fallback present directly from image->base.cpu_map without allocating
++    * intermediate GDI DIB sections. */
+    return VK_SUCCESS;
+ }
+ 
+@@ -625,10 +838,33 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *) drv_chain;
+ 
++   if (chain->present_worker.enabled) {
++      mtx_lock(&chain->present_worker.mutex);
++      chain->present_worker.stop = true;
++      cnd_broadcast(&chain->present_worker.cond);
++      mtx_unlock(&chain->present_worker.mutex);
++      thrd_join(chain->present_worker.thread, NULL);
++      cnd_destroy(&chain->present_worker.cond);
++      mtx_destroy(&chain->present_worker.mutex);
++      chain->present_worker.enabled = false;
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       wsi_win32_image_finish(chain, allocator, &chain->images[i]);
+ 
+-   DeleteDC(chain->chain_dc);
++   if (chain->chain_dc)
++      ReleaseDC(chain->wnd, chain->chain_dc);
++
++   if (chain->d3d11.swapchain) {
++      mtx_lock(&chain->wsi->d3d11.mutex);
++      if (chain->wsi->d3d11.context) {
++         chain->wsi->d3d11.context->ClearState();
++         chain->wsi->d3d11.context->Flush();
++      }
++      chain->d3d11.swapchain->Release();
++      chain->d3d11.swapchain = NULL;
++      mtx_unlock(&chain->wsi->d3d11.mutex);
++   }
+ 
+    if (chain->surface->current_swapchain == chain)
+       chain->surface->current_swapchain = NULL;
+@@ -742,6 +978,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
+    return result;
+ }
+ 
++static bool
++wsi_win32_is_out_of_date(struct wsi_win32_swapchain *chain)
++{
++   if (!chain->wnd)
++      return false;
++   RECT rc;
++   if (!GetClientRect(chain->wnd, &rc))
++      return false;
++   uint32_t cur_w = (uint32_t)(rc.right - rc.left);
++   uint32_t cur_h = (uint32_t)(rc.bottom - rc.top);
++   if (cur_w == 0 || cur_h == 0)
++      return false;
++   return (cur_w != chain->created_client_w || cur_h != chain->created_client_h);
++}
++
+ static VkResult
+ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+                              const VkAcquireNextImageInfoKHR *info,
+@@ -754,6 +1005,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+    if (chain->status != VK_SUCCESS)
+       return chain->status;
+ 
++   if (!chain->dxgi && wsi_win32_is_out_of_date(chain))
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
+    /* acquire timeout has to be explicitly handled for sw wsi */
+    if (!chain->dxgi)
+       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
+@@ -823,6 +1077,205 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++wsi_win32_present_image_d3d11(struct wsi_win32_swapchain *chain,
++                              struct wsi_win32_image *image)
++{
++   struct wsi_win32 *wsi = chain->wsi;
++   VkResult result = VK_SUCCESS;
++
++   mtx_lock(&wsi->d3d11.mutex);
++
++   if (!chain->d3d11.swapchain || !wsi->d3d11.context) {
++      mtx_unlock(&wsi->d3d11.mutex);
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   }
++
++   ID3D11Texture2D *backbuf = NULL;
++   static int stats_on = -1;
++   if (stats_on < 0) {
++      const char *e = getenv("TU_FRAME_STATS");
++      stats_on = (e && e[0] == '1') ? 1 : 0;
++   }
++   LARGE_INTEGER qf = {}, qt0 = {}, qt1 = {}, qt2 = {};
++   if (stats_on) {
++      QueryPerformanceFrequency(&qf);
++      QueryPerformanceCounter(&qt0);
++   }
++   HRESULT hr = chain->d3d11.swapchain->GetBuffer(
++      0, TU_IID_ID3D11Texture2D, (void **)&backbuf);
++   if (SUCCEEDED(hr) && backbuf) {
++      wsi->d3d11.context->UpdateSubresource(
++         backbuf, 0, NULL,
++         image->base.cpu_map,
++         (UINT)image->base.row_pitches[0],
++         0);
++      backbuf->Release();
++   }
++   if (stats_on) QueryPerformanceCounter(&qt1);
++
++   UINT sync_interval = 0;
++   UINT present_flags = 0;
++   if (chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR) {
++      sync_interval = 1;
++   } else if (chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
++              chain->d3d11.allow_tearing) {
++      present_flags = DXGI_PRESENT_ALLOW_TEARING;
++   }
++
++   hr = chain->d3d11.swapchain->Present(sync_interval, present_flags);
++   if (hr == DXGI_ERROR_INVALID_CALL && (present_flags & DXGI_PRESENT_ALLOW_TEARING)) {
++      hr = chain->d3d11.swapchain->Present(0, 0);
++   }
++   if (stats_on) {
++      QueryPerformanceCounter(&qt2);
++      static double sum_up = 0, sum_pr = 0;
++      static int cnt = 0;
++      sum_up += (double)(qt1.QuadPart - qt0.QuadPart) * 1000.0 / qf.QuadPart;
++      sum_pr += (double)(qt2.QuadPart - qt1.QuadPart) * 1000.0 / qf.QuadPart;
++      cnt++;
++      if (cnt % 30 == 0) {
++         fprintf(stderr, "[WSI-STAT] n=%d avg_upload=%.2fms avg_present=%.2fms\n",
++                 cnt, sum_up / 30.0, sum_pr / 30.0);
++         fflush(stderr);
++         sum_up = 0; sum_pr = 0;
++      }
++   }
++
++   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
++      result = VK_ERROR_DEVICE_LOST;
++
++   mtx_unlock(&wsi->d3d11.mutex);
++   return result;
++}
++
++static VkResult
++wsi_win32_present_image_now(struct wsi_win32_swapchain *chain,
++                            struct wsi_win32_image *image)
++{
++   if (chain->d3d11.swapchain)
++      return wsi_win32_present_image_d3d11(chain, image);
++
++   /* Zero-intermediate-copy direct GDI presentation (used when DXGI is
++    * overridden by DXVK/vkd3d-proton or TU_WSI_GDI=1 is requested). */
++   HDC dst_dc = GetDC(chain->wnd);
++   if (dst_dc && image->base.cpu_map) {
++      const uint32_t pitch = image->base.row_pitches[0];
++      if ((pitch & 3u) == 0 && pitch >= chain->extent.width * 4u) {
++         RECT rc = { 0, 0, (LONG)chain->extent.width, (LONG)chain->extent.height };
++         int dst_w = (int)chain->extent.width;
++         int dst_h = (int)chain->extent.height;
++         if (GetClientRect(chain->wnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
++            dst_w = rc.right - rc.left;
++            dst_h = rc.bottom - rc.top;
++         }
++
++         struct {
++            BITMAPINFOHEADER hdr;
++            DWORD masks[3];
++         } bmi = {};
++         bmi.hdr.biSize = sizeof(BITMAPINFOHEADER);
++         bmi.hdr.biWidth = (LONG)(pitch / 4u);
++         bmi.hdr.biHeight = -(LONG)chain->extent.height;
++         bmi.hdr.biPlanes = 1;
++         bmi.hdr.biBitCount = 32;
++         if (chain->image_format == VK_FORMAT_R8G8B8A8_UNORM ||
++             chain->image_format == VK_FORMAT_R8G8B8A8_SRGB) {
++            bmi.hdr.biCompression = BI_BITFIELDS;
++            bmi.masks[0] = 0x000000FFu;
++            bmi.masks[1] = 0x0000FF00u;
++            bmi.masks[2] = 0x00FF0000u;
++         } else {
++            bmi.hdr.biCompression = BI_RGB;
++         }
++
++         if (dst_w == (int)chain->extent.width && dst_h == (int)chain->extent.height) {
++            SetDIBitsToDevice(dst_dc,
++                              0, 0, chain->extent.width, chain->extent.height,
++                              0, 0, 0, chain->extent.height,
++                              image->base.cpu_map, (const BITMAPINFO *)&bmi,
++                              DIB_RGB_COLORS);
++         } else {
++            SetStretchBltMode(dst_dc, COLORONCOLOR);
++            StretchDIBits(dst_dc,
++                          0, 0, dst_w, dst_h,
++                          0, 0, (int)chain->extent.width, (int)chain->extent.height,
++                          image->base.cpu_map, (const BITMAPINFO *)&bmi,
++                          DIB_RGB_COLORS, SRCCOPY);
++         }
++      }
++      ReleaseDC(chain->wnd, dst_dc);
++   }
++
++   return chain->status;
++}
++
++static int
++wsi_win32_present_worker_main(void *arg)
++{
++   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
++   const struct wsi_device *wsi = chain->base.wsi;
++
++   for (;;) {
++      mtx_lock(&chain->present_worker.mutex);
++      while (chain->present_worker.count == 0 && !chain->present_worker.stop) {
++         cnd_wait(&chain->present_worker.cond, &chain->present_worker.mutex);
++      }
++      if (chain->present_worker.count == 0 && chain->present_worker.stop) {
++         mtx_unlock(&chain->present_worker.mutex);
++         break;
++      }
++      uint32_t image_index = chain->present_worker.queue[chain->present_worker.head];
++      chain->present_worker.head = (chain->present_worker.head + 1) % ARRAY_SIZE(chain->present_worker.queue);
++      chain->present_worker.count--;
++      bool stopping = chain->present_worker.stop;
++      mtx_unlock(&chain->present_worker.mutex);
++
++      struct wsi_win32_image *image = &chain->images[image_index];
++
++      static int wstats = -1;
++      if (wstats < 0) {
++         const char *e = getenv("TU_FRAME_STATS");
++         wstats = (e && e[0] == '1') ? 1 : 0;
++      }
++      LARGE_INTEGER wf = {}, wt0 = {}, wt1 = {};
++      if (wstats) { QueryPerformanceFrequency(&wf); QueryPerformanceCounter(&wt0); }
++
++      if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
++         wsi->WaitForFences(chain->base.device, 1,
++                            &chain->base.fences[image_index], true, ~0ull);
++      }
++
++      if (wstats) {
++         QueryPerformanceCounter(&wt1);
++         static LARGE_INTEGER prev_t = {};
++         static double sum_wait = 0, sum_dt = 0;
++         static int wcnt = 0;
++         sum_wait += (double)(wt1.QuadPart - wt0.QuadPart) * 1000.0 / wf.QuadPart;
++         if (prev_t.QuadPart)
++            sum_dt += (double)(wt1.QuadPart - prev_t.QuadPart) * 1000.0 / wf.QuadPart;
++         prev_t = wt1;
++         wcnt++;
++         if (wcnt % 30 == 0) {
++            double avg_dt = sum_dt / 30.0;
++            fprintf(stderr, "[FRAME-STAT] n=%d avg_frame=%.2fms (%.2f FPS) worker_fence_wait=%.2fms\n",
++                    wcnt, avg_dt, avg_dt > 0 ? 1000.0 / avg_dt : 0.0, sum_wait / 30.0);
++            fflush(stderr);
++            sum_wait = 0; sum_dt = 0;
++         }
++      }
++
++      if (!stopping) {
++         VkResult res = wsi_win32_present_image_now(chain, image);
++         if (res == VK_ERROR_DEVICE_LOST)
++            chain->status = res;
++      }
++
++      wsi_win32_set_image_idle(chain, image);
++   }
++   return 0;
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+@@ -838,20 +1291,41 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+    if (chain->dxgi)
+       return wsi_win32_queue_present_dxgi(chain, image, damage);
+ 
+-   char *ptr = (char *)image->base.cpu_map;
+-   char *dptr = (char *)image->sw.ppvBits;
++   if (chain->present_worker.enabled) {
++      mtx_lock(&chain->acquire_mutex);
++      image->state = WSI_IMAGE_QUEUED;
++      mtx_unlock(&chain->acquire_mutex);
++
++      mtx_lock(&chain->present_worker.mutex);
++      if (chain->present_worker.count < ARRAY_SIZE(chain->present_worker.queue)) {
++         chain->present_worker.queue[chain->present_worker.tail] = image_index;
++         chain->present_worker.tail = (chain->present_worker.tail + 1) % ARRAY_SIZE(chain->present_worker.queue);
++         chain->present_worker.count++;
++         cnd_signal(&chain->present_worker.cond);
++         mtx_unlock(&chain->present_worker.mutex);
++      } else {
++         mtx_unlock(&chain->present_worker.mutex);
++         /* Ring full (unlikely): fall back to inline present */
++         if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
++            chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                           &chain->base.fences[image_index], true, ~0ull);
++         }
++         wsi_win32_present_image_now(chain, image);
++         wsi_win32_set_image_idle(chain, image);
++      }
+ 
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
++      if (chain->status == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      return chain->status;
+    }
+-   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
+-      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
+ 
++   VkResult result = wsi_win32_present_image_now(chain, image);
+    wsi_win32_set_image_idle(chain, image);
+ 
+-   return chain->status;
++   if (result == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
++   return result;
+ }
+ 
+ static VkResult
+@@ -1000,6 +1474,19 @@ wsi_win32_surface_create_swapchain(
+    chain->base.queue_present = wsi_win32_queue_present;
+    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
+    chain->extent = create_info->imageExtent;
++   chain->image_format = create_info->imageFormat;
++   chain->wnd = surface->base.hwnd;
++   {
++      RECT rc;
++      if (surface->base.hwnd && GetClientRect(surface->base.hwnd, &rc) &&
++          rc.right > rc.left && rc.bottom > rc.top) {
++         chain->created_client_w = (uint32_t)(rc.right - rc.left);
++         chain->created_client_h = (uint32_t)(rc.bottom - rc.top);
++      } else {
++         chain->created_client_w = create_info->imageExtent.width;
++         chain->created_client_h = create_info->imageExtent.height;
++      }
++   }
+ 
+    chain->wsi = wsi;
+    chain->status = VK_SUCCESS;
+@@ -1010,6 +1497,8 @@ wsi_win32_surface_create_swapchain(
+       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
+       if (result != VK_SUCCESS)
+          goto fail;
++   } else {
++      wsi_win32_try_create_d3d11_swapchain(surface, wsi, create_info, chain);
+    }
+ 
+    for (uint32_t image = 0; image < num_images; image++) {
+@@ -1022,6 +1511,28 @@ wsi_win32_surface_create_swapchain(
+       chain->base.image_count++;
+    }
+ 
++   /* Enable async present worker for multi-buffered user-mode swapchains so
++    * GPU rendering of frame N+1 overlaps with waiting and presenting frame N. */
++   {
++      const char *sync_env = getenv("TU_WSI_SYNC");
++      if (!chain->dxgi && num_images >= 2 && !(sync_env && sync_env[0] == '1')) {
++         if (mtx_init(&chain->present_worker.mutex, mtx_plain) == thrd_success) {
++            if (cnd_init(&chain->present_worker.cond) == thrd_success) {
++               if (thrd_create(&chain->present_worker.thread,
++                               wsi_win32_present_worker_main, chain) == thrd_success) {
++                  chain->present_worker.enabled = true;
++                  chain->base.async_present = true;
++               } else {
++                  cnd_destroy(&chain->present_worker.cond);
++                  mtx_destroy(&chain->present_worker.mutex);
++               }
++            } else {
++               mtx_destroy(&chain->present_worker.mutex);
++            }
++         }
++      }
++   }
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;
+@@ -1109,6 +1620,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+    wsi->alloc = alloc;
+    wsi->wsi = wsi_device;
+ 
++   if (mtx_init(&wsi->d3d11.mutex, mtx_plain) == thrd_success)
++      wsi->d3d11.mutex_init = true;
++
+    if (!wsi_device->sw) {
+       wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
+       if (!wsi->dxgi.factory) {
+@@ -1157,5 +1671,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+    if (wsi->dxgi.dcomp)
+       wsi->dxgi.dcomp->Release();
+ 
++   if (wsi->d3d11.factory)
++      wsi->d3d11.factory->Release();
++   if (wsi->d3d11.context)
++      wsi->d3d11.context->Release();
++   if (wsi->d3d11.device)
++      wsi->d3d11.device->Release();
++   if (wsi->d3d11.d3d11_mod)
++      FreeLibrary(wsi->d3d11.d3d11_mod);
++   if (wsi->d3d11.mutex_init)
++      mtx_destroy(&wsi->d3d11.mutex);
++
+    vk_free(alloc, wsi);
+ }
