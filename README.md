@@ -44,7 +44,7 @@ C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Micr
 ## Repository Structure
 
 - `mesa/` — Modified/added source and Meson build files (`meson.options`, `src/freedreno/vulkan/meson.build`, `tu_knl_gsl.cc`, and all SC8280XP/Windows fixes) on top of upstream `mesa-26.3.1.tar.xz`.
-- `patches/mesa-26.3.1-8280xp-woa.patch` — Unified C/C++ source patch against upstream `mesa-26.3.1.tar.xz` (note: also copy `mesa/meson.options` and `mesa/src/freedreno/vulkan/meson.build` for `-Dfreedreno-kmds=gsl`).
+- `patches/mesa-26.3.1-8280xp-woa.patch` — Complete unified source patch (57 changed/added files) against upstream `mesa-26.3.1.tar.xz` (note: also copy `mesa/meson.options` and `mesa/src/freedreno/vulkan/meson.build` for `-Dfreedreno-kmds=gsl`).
 - `build-config/` — Native MSVC `clang-cl` configs for ARM64X (`arm64-msvc.ini`, `arm64ec-msvc.ini`) and legacy `llvm-mingw` cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
 - `scripts/` — ARM64X build & link automation (`build-arm64x.ps1`, `gen_arm64x.py`), process-scoped launchers (`run-with-turnip.cmd`, `run-with-turnip-turbo.cmd`), and the desktop management toolbox (`Turnip_8cx_Toolbox.ps1`).
 - `docs/` — Detailed project status, architecture context, decisions, and evidence logs ([docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)).
@@ -54,9 +54,8 @@ C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Micr
 ```bash
 tar -xf mesa-26.3.1.tar.xz
 cd mesa-26.3.1
+git apply --check /path/to/patches/mesa-26.3.1-8280xp-woa.patch
 git apply /path/to/patches/mesa-26.3.1-8280xp-woa.patch
-cp /path/to/mesa/meson.options ./meson.options
-cp /path/to/mesa/src/freedreno/vulkan/meson.build ./src/freedreno/vulkan/meson.build
 ```
 
 To build the single hybrid **ARM64X** `vulkan_freedreno.dll` on Windows 11 ARM64 (requires VS 2022 Build Tools ARM64/ARM64EC + LLVM `clang-cl`/`lld-link` 22+ + Windows SDK 26100+):
