@@ -1,11 +1,13 @@
 # MESA — NEXT_TASK.md
 
-## 唯一下一任务：评估是否基于新版 Mesa 源码重建工作区，以排查 Adreno 690 Turnip 重负载渲染（UBWC/LRZ）与 `deviceLUID` 适配
+## 当前阶段结论：Mesa 26.3.1 Turnip (ARM64X) 实用路线已基本收工
 
-### 执行边界
-- 保持 `C:\Program Files\Turnip\` 当前可正常跑 60fps Eden 的 `26.3.1` 部署不动，所有新编译/测试在独立目录隔离验证。
-- 不修改 `qcdxkm8280.sys` 内核与 `C:\Windows\System32\libgsluser.dll`（`31.0.14.0`）。
+### 已完成目标
+- 3DMark Steel Nomad Light 花屏消除、退出崩溃修复与窗口化性能追平原生（~98.5%）；
+- Eden 模拟器兼容性回退验证；
+- 上游 7 项通用补丁合入（含 Windows IR3 磁盘缓存启用）；
+- ARM64X 单一混合 DLL 构建、工具箱整合与 GitHub 仓库（`KarenKastlana/mesa-8280xp-woa`）同步。
 
-### 执行步骤
-1. 若用户计划继续 Mesa 二次开发：先确认本地是否另有 `mesa` 源码备份，或重新拉取 Mesa Turnip Windows 仓库至新目录。
-2. 针对 Adreno 690 在重负载 PBR/体积光下的花屏，使用 `TU_DEBUG`（只读环境变量对照）验证是 UBWC 还是 LRZ 导致，并评估 Turnip 上游新版本是否已改善 A690 支持与 `deviceLUIDValid` 上报。
+### 后续可选探索方向（高门槛，按需启动）
+1. **全屏呈现零拷贝优化**：研究在 Windows WSI 中实现类似原生的 D3D12 共享纹理呈现与 `VK_EXT_full_screen_exclusive`，以消除全屏模式约 10% 的帧率差距（`8.24` vs 原生 `9.21 FPS`）。
+2. **直连 WDDM KMD 探索**：若未来需脱离 `libgsluser.dll`，可先探测 `qcdxkm8280.sys` 的 QCT 私有接口版本，评估将 `tu_knl_wddm.cc` 从 X1-85（4.50）适配到 8cx Gen 3（A690）的可行性。
