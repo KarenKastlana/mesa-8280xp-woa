@@ -1,6 +1,6 @@
 # mesa-8280xp-woa
 
-Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port and patchset for **Qualcomm Snapdragon 8cx Gen 3 (SC8280XP / Adreno 690)** on **Windows 11 ARM64**, bridging userspace Vulkan/OpenGL through Qualcomm's `libgsluser.dll` to `qcdxkm8280.sys` — with **ARM64X single hybrid DLL** support (serving both ARM64 and x64 apps) and **no kernel driver modification / HVCI stays enabled**.
+Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port and patchset for **Qualcomm Snapdragon 8cx Gen 3 (SC8280XP / Adreno 690)** on **Windows 11 ARM64**, bridging userspace Vulkan/OpenGL through Qualcomm's `libgsluser.dll` to `qcdxkm8280.sys` — with **ARM64X single hybrid DLL** support (serving ARM64, ARM64EC and x64 apps) and **no kernel driver modification / HVCI stays enabled**.
 
 > **Status**: Public release — see [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) for prebuilt ARM64X Turnip + Zink binaries and one-click installer.
 
@@ -8,13 +8,14 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 
 - **KarenKastlana**
 - **Gemini** (Co-author)
+- **GPT** (OpenAI Codex) — ARM64EC entrypoint repair, build automation and Vulkan validation
 - Based on upstream [Mesa 26.3.1](https://www.mesa3d.org/) (MIT License)
 - Includes 7 cherry-picked/adapted patches from `strongtz/mesa` and `happyme531/mesa-turnip-windows` (see [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md))
 
 ## Key Highlights (2026-12-15)
 
 - **Original Windows GSL Backend (`tu_knl_gsl.cc`)**: Bridges Turnip directly to Qualcomm's `libgsluser.dll` on SC8280XP (Adreno 690, `chip_id = 0x06090000`).
-- **ARM64X Single Hybrid DLL**: Built with VS 2022 Build Tools + `clang-cl` + `lld-link /machine:arm64x`, producing a single `vulkan_freedreno.dll` serving both native ARM64 and x64 processes.
+- **ARM64X Single Hybrid DLL**: Built with VS 2022 Build Tools + `clang-cl` + `lld-link /machine:arm64x`, producing a single `vulkan_freedreno.dll` serving ARM64, ARM64EC and x64 applications.
 - **Windows Exit Crash Fix (`0xC0000005`)**: Fixed upstream `util_barrier_wait` / `util_queue_finish` race conditions on Windows (`u_thread.c`, `u_queue.c`).
 - **Adreno 690 Rendering & Performance Defaults**: Zero-env-var `sysmem` default (eliminating heavy-load GMEM artifacts), 8 native Adreno 690 `magic_raw` register overrides, `TU_DS_UBWC`, `TU_FIBERS_4X`, `TU_VSC_LARGE`, `TU_FORCE_THREAD128`, `TU_CCU_CONCURRENT=2`, and Windows IR3 disk cache enabled.
 - **Game/Emulator Compatibility**: Safe defaults verified with Eden ARM64 (*Super Mario Odyssey* — clean launch, accurate colors, 60 FPS), with optional Turbo env flags (`TU_EARLY_PREAMBLE_PS=1`, `TU_MUTABLE_UBWC=1`) for benchmarking.
@@ -35,7 +36,8 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 
 The 2026-12-15 build could enumerate Turnip in native ARM64 apps but fail
 to resolve `vkCreateInstance` in x64 apps. The benchmark results above are
-historical. Use the updated ARM64X release for both architectures.
+historical. The 20261216 release passed compute and rendering workloads on SC8280XP
+using ARM64, ARM64EC and x64 applications with the same Turnip ICD.
 
 For a process-only launch, run `turnip\vulkan\run-with-turnip.cmd app.exe`
 from the extracted package. For the installed driver, use toolbox option 1.
@@ -93,7 +95,7 @@ before linking both views. This step depends on Mesa 26.3.1 table layouts
 and LLVM ARM64EC name decoration. Recheck these when upgrading.
 
 To validate, point both Vulkan variables in a fresh shell at that single
-manifest. Run native ARM64 and x64 Vulkan clients separately. Both should
+manifest. Run ARM64, ARM64EC and x64 Vulkan clients separately. All three should
 enumerate Turnip Adreno 690 with Vulkan 1.3.363 and complete GPU work.
 Checking PE exports alone cannot establish that the ICD works.
 
