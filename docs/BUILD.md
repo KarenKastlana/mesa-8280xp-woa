@@ -1,0 +1,77 @@
+# Build Turnip for Windows on ARM
+
+This procedure builds the Vulkan driver. The release packager reuses existing Zink binaries.
+
+Use an unmodified Mesa 26.3.1 release tarball. The 57 files in `mesa/`
+are an overlay. Either copy that tree over the extracted sources **or**
+apply the complete LF patch below. It includes the GSL Meson options.
+
+Run these commands in one PowerShell session from the repository root. Adjust paths to your installation.
+Use an empty build root when changing sources or compilers.
+
+```powershell
+$src = 'D:\src\mesa-26.3.1'
+$patch = (Resolve-Path .\patches\mesa-26.3.1-8280xp-woa.patch).Path
+git -C $src apply --check $patch
+if ($LASTEXITCODE) { throw 'Patch check failed' }
+git -C $src apply $patch
+if ($LASTEXITCODE) { throw 'Patch failed' }
+```
+
+## Toolchain and dependencies
+
+Use VS 2022 Build Tools with ARM64 and ARM64EC libraries, Windows SDK
+10.0.26100.0, LLVM 23.1.7 (including clang-cl, lld-link, llvm-lib, llvm-ar
+and llvm-nm), Python 3.11, glslangValidator, win_flex and win_bison.
+The build script uses Meson offline mode. Prepare dependencies first.
+
+```powershell
+python -m venv .venv
+$py = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $py -m pip install meson==1.12.1 ninja==1.13.2 mako packaging PyYAML
+& $py -m mesonbuild.mesonmain subprojects download --sourcedir $src DirectX-Headers libarchive libxml2 zlib
+```
+
+The December 16 build used prepopulated dependencies. For offline builds, populate `subprojects/` with DirectX-Headers-1.0
+(v1.619.1), libarchive-3.7.2, libxml2-2.11.6 and zlib-1.3.1 including their
+Meson build files. For a plain zlib 1.3.1 extraction without Meson files,
+copy `build-config/zlib-1.3.1.meson.build` into that directory as `meson.build`.
+
+```powershell
+.\scripts\build-arm64x.ps1 -MesaSrc $src -BuildRoot D:\build\turnip-2631 `
+  -VsDevCmd 'D:\VS2022BuildTools\VC\Auxiliary\Build\vcvarsall.bat' `
+  -LlvmBin D:\LLVM\bin -PythonExe $py `
+  -ToolsPath 'D:\tools\glslang\bin;D:\tools\winflexbison'
+```
+
+## Verify the output
+
+For the example paths above, run the following in a dedicated PowerShell window. These variables affect that window and its child processes only.
+
+```powershell
+$env:VK_DRIVER_FILES = "D:\build\turnip-2631\turnip-arm64x\turnip_icd.json"
+$env:VK_ICD_FILENAMES = $env:VK_DRIVER_FILES
+```
+
+Use `turnip-arm64x/vulkan_freedreno.dll` and `turnip-arm64x/turnip_icd.json`
+together. Intermediate architecture builds are linker inputs only.
+The build recompiles four generated ARM64EC tables against defined symbols
+before linking both views. This step depends on Mesa 26.3.1 table layouts
+and LLVM ARM64EC name decoration. Recheck these when upgrading.
+
+To validate, point both Vulkan variables in a fresh shell at that single
+manifest. Run ARM64, ARM64EC and x64 Vulkan clients separately. All three should
+enumerate Turnip Adreno 690 with Vulkan 1.3.363 and complete GPU work.
+Checking PE exports alone cannot establish that the ICD works.
+
+## Package a release
+
+After validating ARM64, ARM64EC and x64 clients, download the original
+[20261215 ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261215).
+The packager checks its SHA-256, reuses its installer and Zink files, and
+replaces the Turnip DLL, ICD JSON, toolbox and launchers. Supply a new
+destination filename. This step does not install or publish anything.
+
+```powershell
+& $py .\scripts\package_release.py .\mesa-turnip-26.3.1-8280xp-arm64x-20261215.zip D:\build\turnip-2631\turnip-arm64x .\turnip-updated.zip
+```
