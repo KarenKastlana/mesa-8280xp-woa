@@ -1,5 +1,7 @@
 # MESA — PROJECT_STATUS.md
 
+> 历史记录。2026-12-16 已修复 ARM64X 的 x64 入口表。下文中的旧路径、DLL 大小及 DZN 双清单配置仅供追溯。当前构建与单 ICD 用法见 [README](../README.md)。
+
 > 最后更新：2026-12-15  
 > 目标平台：HUAWEI MateBook E Go / Qualcomm Snapdragon 8cx Gen 3（SC8280XP / Adreno 690）/ Windows 11 ARM64 Build 28000
 

@@ -31,37 +31,82 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 | **Eden ARM64** (*Super Mario Odyssey*) | **60 FPS** | — | Zero env vars, no artifacts/crashes |
 | **`vk_bench.exe` / `wsi_bench.exe`** | `838.2 GFLOPS` / `1148.2 FPS` | — | `EXIT:0` |
 
-## 3DMark UI Launch Tip (Zero Code Changes)
+## Using the single ICD
 
-Set both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to:
+The 2026-12-15 build could enumerate Turnip in native ARM64 apps but fail
+to resolve `vkCreateInstance` in x64 apps. The benchmark results above are
+historical. Use the updated ARM64X release for both architectures.
 
-```text
-C:\Program Files\Turnip\vulkan\turnip_icd.json;C:\Program Files\WindowsApps\Microsoft.D3DMappingLayers_1.2608.3.0_arm64__8wekyb3d8bbwe\dzn_icd.x64.json
-```
+For a process-only launch, run `turnip\vulkan\run-with-turnip.cmd app.exe`
+from the extracted package. For the installed driver, use toolbox option 1.
+Both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` should point to just
+`C:\Program Files\Turnip\vulkan\turnip_icd.json`. Restart existing launchers
+after changing the environment. The older 3DMark workaround added DZN,
+which could select a Microsoft Direct3D12 device instead of Turnip.
 
-`adapter_info.exe` (x64) passes `vulkan11Supported: true` via `dzn_icd.x64.json`, while the native ARM64 `3DMarkSteelNomad.exe` automatically skips the x64 ICD and renders directly on the ARM64X Turnip DLL (restart Steam after updating env vars).
+## Build Turnip for Windows on ARM
 
-## Repository Structure
+Use an unmodified Mesa 26.3.1 release tarball. The 57 files in `mesa/`
+are an overlay. Either copy that tree over the extracted sources **or**
+apply the complete LF patch below. It includes the GSL Meson options.
 
-- `mesa/` — Modified/added source and Meson build files (`meson.options`, `src/freedreno/vulkan/meson.build`, `tu_knl_gsl.cc`, and all SC8280XP/Windows fixes) on top of upstream `mesa-26.3.1.tar.xz`.
-- `patches/mesa-26.3.1-8280xp-woa.patch` — Complete unified source patch (57 changed/added files) against upstream `mesa-26.3.1.tar.xz` (note: also copy `mesa/meson.options` and `mesa/src/freedreno/vulkan/meson.build` for `-Dfreedreno-kmds=gsl`).
-- `build-config/` — Native MSVC `clang-cl` configs for ARM64X (`arm64-msvc.ini`, `arm64ec-msvc.ini`) and legacy `llvm-mingw` cross-compilation files (`arm64ec-mingw-cross.txt`, `x86_64-mingw-cross.txt`).
-- `scripts/` — ARM64X build & link automation (`build-arm64x.ps1`, `gen_arm64x.py`), process-scoped launchers (`run-with-turnip.cmd`, `run-with-turnip-turbo.cmd`), and the desktop management toolbox (`Turnip_8cx_Toolbox.ps1`).
-- `docs/` — Detailed project status, architecture context, decisions, and evidence logs ([docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)).
-
-## Applying the Patch & Building ARM64X
-
-```bash
-tar -xf mesa-26.3.1.tar.xz
-cd mesa-26.3.1
-git apply --check /path/to/patches/mesa-26.3.1-8280xp-woa.patch
-git apply /path/to/patches/mesa-26.3.1-8280xp-woa.patch
-```
-
-To build the single hybrid **ARM64X** `vulkan_freedreno.dll` on Windows 11 ARM64 (requires VS 2022 Build Tools ARM64/ARM64EC + LLVM `clang-cl`/`lld-link` 22+ + Windows SDK 26100+):
+Run in PowerShell from this repository. Adjust paths to your installation.
+Use an empty build root when changing sources or compilers.
 
 ```powershell
-.\scripts\build-arm64x.ps1 -MesaSrc "D:\path\to\mesa-26.3.1" -BuildRoot "D:\path\to\build"
+$src = 'D:\src\mesa-26.3.1'
+$patch = (Resolve-Path .\patches\mesa-26.3.1-8280xp-woa.patch).Path
+git -C $src apply --check $patch
+if ($LASTEXITCODE) { throw 'Patch check failed' }
+git -C $src apply $patch
+if ($LASTEXITCODE) { throw 'Patch failed' }
+```
+
+Use VS 2022 Build Tools with ARM64 and ARM64EC libraries, Windows SDK
+10.0.26100.0, LLVM 23.1.7 (including clang-cl, lld-link, llvm-lib, llvm-ar
+and llvm-nm), Python 3.11, glslangValidator, win_flex and win_bison.
+The build script uses Meson offline mode. Prepare dependencies first.
+
+```powershell
+python -m venv .venv
+$py = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $py -m pip install meson==1.12.1 ninja==1.13.2 mako packaging PyYAML
+& $py -m mesonbuild.mesonmain subprojects download --sourcedir $src DirectX-Headers libarchive libxml2 zlib
+```
+
+For offline builds, prepopulate `subprojects/` with DirectX-Headers-1.0
+(v1.619.1), libarchive-3.7.2, libxml2-2.11.6 and zlib-1.3.1 including their
+Meson build files. For a plain zlib 1.3.1 extraction without Meson files,
+copy `build-config/zlib-1.3.1.meson.build` into that directory as `meson.build`.
+
+```powershell
+.\scripts\build-arm64x.ps1 -MesaSrc $src -BuildRoot D:\build\turnip-2631 `
+  -VsDevCmd 'D:\VS2022BuildTools\VC\Auxiliary\Build\vcvarsall.bat' `
+  -LlvmBin D:\LLVM\bin -PythonExe $py `
+  -ToolsPath 'D:\tools\glslang\bin;D:\tools\winflexbison'
+```
+
+Use `turnip-arm64x/vulkan_freedreno.dll` and `turnip-arm64x/turnip_icd.json`
+together. Intermediate architecture builds are linker inputs only.
+The build recompiles four generated ARM64EC tables against defined symbols
+before linking both views. This step depends on Mesa 26.3.1 table layouts
+and LLVM ARM64EC name decoration. Recheck these when upgrading.
+
+To validate, point both Vulkan variables in a fresh shell at that single
+manifest. Run native ARM64 and x64 Vulkan clients separately. Both should
+enumerate Turnip Adreno 690 with Vulkan 1.3.363 and complete GPU work.
+Checking PE exports alone cannot establish that the ICD works.
+
+## Package a release
+
+After validating both architectures, download the original
+[20261215 ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261215).
+The packager checks its SHA-256, reuses its installer and Zink files, and
+replaces the Turnip DLL, ICD JSON, toolbox and launchers. Supply a new
+destination filename. This step does not install or publish anything.
+
+```powershell
+& $py .\scripts\package_release.py .\mesa-turnip-26.3.1-8280xp-arm64x-20261215.zip D:\build\turnip-2631\turnip-arm64x .\turnip-updated.zip
 ```
 
 ## License

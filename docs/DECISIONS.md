@@ -1,5 +1,7 @@
 # MESA — DECISIONS.md
 
+> 历史记录。2026-12-16 已修复 ARM64X 的 x64 入口表。下文中的旧路径、DLL 大小及 DZN 双清单配置仅供追溯。当前构建与单 ICD 用法见 [README](../README.md)。
+
 | 决策 | 依据 | 状态 |
 | :--- | :--- | :--- |
 | **采用 `Turnip + Zink` 作为开源图形栈，不移植 `Freedreno + d3d10umd`** | Turnip 通过 `tu_knl_gsl.cc` 桥接原厂 `libgsluser.dll`，无需替换内核或关闭 HVCI；Zink 直接提供 OpenGL 4.6 | **已定案** |

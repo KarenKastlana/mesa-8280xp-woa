@@ -1,5 +1,7 @@
 # MESA — NEXT_TASK.md
 
+> 历史记录。2026-12-16 已修复 ARM64X 的 x64 入口表。下文中的旧路径、DLL 大小及 DZN 双清单配置仅供追溯。当前构建与单 ICD 用法见 [README](../README.md)。
+
 ## 当前阶段结论：Mesa 26.3.1 Turnip (ARM64X) 实用路线已基本收工
 
 ### 已完成目标

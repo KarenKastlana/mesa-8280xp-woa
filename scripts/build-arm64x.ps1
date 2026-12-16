@@ -1,14 +1,18 @@
 param(
-    [string]$MesaSrc   = "D:\Antigravity\turnip-8cx\src\mesa-26.3.1",
-    [string]$BuildRoot = "D:\Antigravity\turnip-8cx\build",
-    [string]$VsDevCmd  = "D:\VS2022BuildTools\VC\Auxiliary\Build\vcvarsall.bat",
-    [string]$LlvmBin   = "D:\LLVM\bin",
-    [string]$PythonExe = "D:\Antigravity\turnip-8cx\venv\Scripts\python.exe",
-    [string]$ToolsPath = "D:\Antigravity\turnip-8cx\tools\glslang\bin;D:\Antigravity\turnip-8cx\tools\winflexbison;D:\Antigravity\turnip-8cx\venv\Scripts",
-    [int]$Jobs         = 6
+    [Parameter(Mandatory)][string]$MesaSrc,
+    [Parameter(Mandatory)][string]$BuildRoot,
+    [string]$VsDevCmd = "$env:ProgramFiles\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat",
+    [string]$LlvmBin = "$env:ProgramFiles\LLVM\bin",
+    [string]$PythonExe = "python.exe",
+    [string]$ToolsPath = "",
+    [int]$Jobs = 6
 )
 
 $ErrorActionPreference = 'Stop'
+$MesaSrc = (Resolve-Path -LiteralPath $MesaSrc).Path
+$BuildRoot = (New-Item -ItemType Directory -Force -Path $BuildRoot).FullName
+$PythonExe = (Get-Command $PythonExe -CommandType Application | Select-Object -First 1).Source
+$ToolsPath = "$(Split-Path $PythonExe -Parent);$ToolsPath"
 $RepoRoot   = Split-Path $PSScriptRoot -Parent
 $Arm64Ini   = Join-Path $RepoRoot "build-config\arm64-msvc.ini"
 $Arm64EcIni = Join-Path $RepoRoot "build-config\arm64ec-msvc.ini"
@@ -20,7 +24,7 @@ $MesonOpts = "-Dbuildtype=release -Dwrap_mode=nodownload -Dplatforms=windows -Dg
 
 function Run-VsCmd([string]$inner) {
     $full = "call `"$VsDevCmd`" arm64 && set `"PATH=$LlvmBin;$ToolsPath;%PATH%`" && $inner"
-    cmd /c $full
+    cmd.exe /d /c $full
     if ($LASTEXITCODE -ne 0) { throw "Command failed with exit code $LASTEXITCODE" }
 }
 
@@ -43,7 +47,5 @@ Run-VsCmd "ninja -C `"$Arm64EcDir`" -j $Jobs src/freedreno/vulkan/vulkan_freedre
 
 # 3. Generate full link response files & link single ARM64X hybrid DLL
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-Run-VsCmd "`"$PythonExe`" `"$PSScriptRoot\gen_arm64x.py`""
-Run-VsCmd "lld-link /nologo /machine:arm64x /dll /incremental:no /dynamicbase /nxcompat /subsystem:console /out:`"$OutDir\vulkan_freedreno.dll`" /implib:`"$OutDir\vulkan_freedreno.lib`" /def:`"$Arm64EcDir\src\vulkan\vulkan_api.def`" /defArm64Native:`"$Arm64Dir\src\vulkan\vulkan_api.def`" `@`"$BuildRoot\arm64ec-full.rsp`" `@`"$BuildRoot\arm64-full.rsp`""
-
-Write-Host "`n[OK] Built ARM64X hybrid DLL: $OutDir\vulkan_freedreno.dll" -ForegroundColor Green
+Run-VsCmd "`"$PythonExe`" `"$PSScriptRoot\gen_arm64x.py`" `"$BuildRoot`""
+Write-Host "Built $OutDir\vulkan_freedreno.dll and turnip_icd.json"

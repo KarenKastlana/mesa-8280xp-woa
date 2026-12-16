@@ -14,7 +14,7 @@ $IcdArm64X = "$VulkanDir\turnip_icd.json"
 function Show-Status {
     $cur = [Environment]::GetEnvironmentVariable("VK_DRIVER_FILES", "User")
     if (-not $cur) { $cur = [Environment]::GetEnvironmentVariable("VK_ICD_FILENAMES", "User") }
-    $globalOn = ($cur -and $cur -match "turnip_icd")
+    $globalOn = ($cur -and $cur -eq $IcdArm64X)
     $cacheSizeMB = 0
     $cacheCount = 0
     if (Test-Path $CacheDir) {
@@ -29,8 +29,10 @@ function Show-Status {
     Write-Host "============================================================" -ForegroundColor Cyan
     if ($globalOn) {
         Write-Host " 全局 Vulkan 驱动 : [已开启] Turnip ARM64X (ARM64 + x64)" -ForegroundColor Green
+    } elseif ($cur) {
+        Write-Host " 全局 Vulkan 驱动 : [自定义] $cur" -ForegroundColor Yellow
     } else {
-        Write-Host " 全局 Vulkan 驱动 : [未开启] 高通系统原厂默认" -ForegroundColor Yellow
+        Write-Host " 全局 Vulkan 驱动 : [未开启] 系统默认" -ForegroundColor Yellow
     }
     Write-Host " 驱动存放目录     : $DriverRoot"
     Write-Host " 磁盘着色器缓存   : $CacheDir ($cacheCount 个文件, $cacheSizeMB MB)"
@@ -46,6 +48,10 @@ function Show-Status {
 }
 
 function Enable-GlobalTurnip {
+    if (!(Test-Path -LiteralPath $IcdArm64X) -or !(Test-Path -LiteralPath "$VulkanDir\vulkan_freedreno.dll")) {
+        Write-Host "缺少 Turnip ARM64X 驱动文件，请检查 $VulkanDir" -ForegroundColor Red
+        return
+    }
     [Environment]::SetEnvironmentVariable("VK_DRIVER_FILES", $IcdArm64X, "User")
     [Environment]::SetEnvironmentVariable("VK_ICD_FILENAMES", $IcdArm64X, "User")
     [Environment]::SetEnvironmentVariable("MESA_SHADER_CACHE_DIR", $CacheDir, "User")
@@ -241,7 +247,7 @@ while ($true) {
             Write-Host "`n[OK] 已清空磁盘着色器缓存 ($CacheDir)。" -ForegroundColor Green
             Read-Host "`n按回车返回菜单"
         }
-        "0" { break }
+        "0" { return }
         default { }
     }
 }

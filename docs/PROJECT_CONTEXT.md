@@ -1,5 +1,7 @@
 # MESA — PROJECT_CONTEXT.md
 
+> 历史记录。2026-12-16 已修复 ARM64X 的 x64 入口表。下文中的旧路径、DLL 大小及 DZN 双清单配置仅供追溯。当前构建与单 ICD 用法见 [README](../README.md)。
+
 ## 1. 项目概述
 - **目标**：在 Windows 11 ARM64 + Snapdragon 8cx Gen 3（SC8280XP / Adreno 690）上构建与维护基于 **Mesa 26.3.1** 的纯用户态开源图形栈（**Turnip Vulkan 1.3.363 ARM64X + Zink OpenGL 4.6 + DXVK 2.7.1 + vkd3d-proton 2.14.1**），通过高通 `libgsluser.dll` 直连 `qcdxkm8280.sys`。
 - **与 GPU/NPU 项目的边界**：本目录仅负责 Mesa 用户态图形栈的编译、适配、部署与游戏/模拟器运行调优；不修改 Windows 内核驱动 `qcdxkm8280.sys`。

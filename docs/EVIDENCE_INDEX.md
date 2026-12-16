@@ -1,5 +1,7 @@
 # MESA — EVIDENCE_INDEX.md
 
+> 历史记录。2026-12-16 已修复 ARM64X 的 x64 入口表。下文中的旧路径、DLL 大小及 DZN 双清单配置仅供追溯。当前构建与单 ICD 用法见 [README](../README.md)。
+
 - **源码与构建产物**：
   - 源码树：`D:\Antigravity\turnip-8cx\src\mesa-26.3.1`（对应 GitHub 仓库 `KarenKastlana/mesa-8280xp-woa`）
   - ARM64X 成品：`D:\Antigravity\turnip-8cx\build\turnip-arm64x\vulkan_freedreno.dll`（`13,588,480` 字节）+ `turnip_icd.json`
