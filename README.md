@@ -22,9 +22,22 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 
 ## Benchmarks (HUAWEI MateBook E Go / SC8280XP / Adreno 690)
 
+### 3DMark Steel Nomad Light Vulkan · 2026-12-16
+
+**1,082 points · 8.02 FPS** on the locally installed ARM64X fix.
+The 3DMark Demo x64 UI launched the native ARM64 workload with only the
+Turnip ICD configured. The renderer loaded `vulkan_freedreno.dll` and
+completed the run without adding Microsoft's DZN ICD.
+
+This run confirms the single-ICD launch path. It used the local suite build,
+which differs from the GitHub release binary. The earlier 1,096-point run
+used the DZN workaround and is included below for context.
+
+### Earlier results
+
 | Workload | Turnip `26.3.1` (ARM64X) | Qualcomm Native | Notes |
 | :--- | :--- | :--- | :--- |
-| **3DMark Steel Nomad Light** (3DMark UI Launch, Verified `2026-12-15`) | **`1,096` pts (`8.12 FPS`)** | `1,108` pts (DX12) / `1,219` pts (VK) | **+26.5%** vs old Turnip (`866` pts), zero artifacts |
+| **3DMark Steel Nomad Light** (3DMark UI, DZN workaround, `2026-12-15`) | **`1,096` pts (`8.12 FPS`)** | `1,108` pts (DX12) / `1,219` pts (VK) | **+26.5%** vs old Turnip (`866` pts), zero artifacts |
 | **3DMark Steel Nomad Light** (2560×1440 Windowed, Safe Default) | `7.68–7.83 FPS` | `8.36 FPS` (~1,128 pts) | Zero artifacts, `EXIT:0` |
 | **3DMark Steel Nomad Light** (2560×1440 Windowed, Turbo) | **`8.23–8.25 FPS` (~1,112–1,114 pts)** | `8.36 FPS` (~1,128 pts) | **~98.5%–98.7%** of native |
 | **3DMark Steel Nomad Light** (2560×1600 Fullscreen) | `~8.24 FPS` | `9.21 FPS` (~1,243 pts) | Gap due to D3D11/DXGI vs D3D12 zero-copy WSI |
@@ -35,15 +48,14 @@ Mesa `26.3.1` (**Turnip Vulkan 1.3.363 + Zink OpenGL 4.6**) Windows on ARM port 
 ## Using the single ICD
 
 The 2026-12-15 build could enumerate Turnip in native ARM64 apps but fail
-to resolve `vkCreateInstance` in x64 apps. The benchmark results above are
-historical. The 20261216 release passed compute and rendering workloads on SC8280XP
+to resolve `vkCreateInstance` in x64 apps. The 20261216 release passed compute and rendering workloads on SC8280XP
 using ARM64, ARM64EC and x64 applications with the same Turnip ICD.
 
 For a process-only launch, run `turnip\vulkan\run-with-turnip.cmd app.exe`
 from the extracted package. For the installed driver, use toolbox option 1.
 Both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` should point to just
-`C:\Program Files\Turnip\vulkan\turnip_icd.json`. Restart existing launchers
-after changing the environment. The older 3DMark workaround added DZN,
+`C:\Program Files\Turnip\vulkan\turnip_icd.json`. For 3DMark, fully exit Steam and
+3DMark, then restart Steam after changing the environment. The older 3DMark workaround added DZN,
 which could select a Microsoft Direct3D12 device instead of Turnip.
 
 ## Build Turnip for Windows on ARM
