@@ -4,6 +4,12 @@
 
 Tests on 16 December 2026 used a HUAWEI MateBook E Go with Windows 11 on Arm, Snapdragon 8cx Gen 3 and Adreno 690. Two different builds were tested. Both report Vulkan 1.3.363, so the API version alone cannot identify the file.
 
+## Reading the comparison
+
+The README shows the Vulkan API versions reported by the Qualcomm driver (1.1), Microsoft DZN (1.2.359) and Turnip (1.3.363) on the test machine. These are feature levels, not speed measurements. We have no matched Microsoft-versus-Zink OpenGL benchmark.
+
+Earlier project testing recorded OpenGL 4.6 with Zink and successful GLview 7.4 checks through OpenGL 4.5. In Eden ARM64, *Super Mario Odyssey* 1.3.0 reached 60 FPS in standard mode. The project tracked startup crashes to `TU_EARLY_PREAMBLE_PS` and swapped colors to `TU_MUTABLE_UBWC`. Both settings are off by default. These observations predate the December 16 release and do not isolate the effect of the Vulkan API version.
+
 ## GitHub release · 20261216
 
 The [release archive](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) was built from the Mesa 26.3.1 tarball with the repository patch and prepopulated Meson dependencies. The Turnip DLL was rebuilt. The installer and Zink binaries came from the previous package.

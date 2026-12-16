@@ -2,9 +2,23 @@
 
 [Download the Windows on Arm release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
 
-Run Vulkan applications on **Adreno 690** with Mesa Turnip on Windows 11 on Arm. This port targets the Snapdragon 8cx Gen 3 (SC8280XP). It uses Qualcomm’s installed driver through `libgsluser.dll`, so keep the Qualcomm driver installed.
+**If a game asks for Vulkan 1.3 or an emulator shows broken graphics, try Turnip.** This project brings Mesa’s Vulkan driver to Windows 11 on Arm laptops with the Snapdragon 8cx Gen 3 (SC8280XP) and Adreno 690.
 
-One ARM64X driver serves **ARM64, ARM64EC and x64** applications. All three use the same `turnip_icd.json` file.
+We built a Windows bridge that lets Mesa talk to the GPU through Qualcomm’s existing driver. Keep that driver installed. You can try Turnip with a single app before changing anything for your Windows account.
+
+![Vulkan versions on the same Adreno 690. Qualcomm 1.1, Microsoft compatibility pack 1.2, Mesa Turnip 1.3.](docs/vulkan-en.svg)
+
+On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the other two options fall short of. A higher version gives apps access to newer features. It doesn’t guarantee higher frame rates or fix every graphics bug.
+
+## Will it help my app?
+
+| What you see in graphics settings | What to do |
+| --- | --- |
+| **Vulkan** | Choose Vulkan, start the app with Turnip and check the picture and frame rate. |
+| **OpenGL** | The included Zink libraries provide **OpenGL 4.6** through Vulkan on our test system. Follow the [OpenGL setup](docs/INSTALL.md#opengl-through-zink). |
+| **DirectX only** | The Turnip switch alone has no effect. If the game also offers Vulkan, select it first. |
+
+**Example · Eden emulator** — In an earlier ARM64 test of *Super Mario Odyssey* 1.3.0, the game reached **60 FPS** with correct colors and no visible screen corruption. Two experimental settings had caused startup crashes and swapped red and blue. We left both off by default. For Eden, choose **Vulkan** and use the **standard** launcher, not Turbo.
 
 ## Try it with one application
 
@@ -29,7 +43,7 @@ Run `Install-Turnip.bat` and approve the administrator prompt. The installer cop
 
 ## What the ZIP includes
 
-- **Turnip** provides Vulkan. For an installed copy, both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` point to `C:\Program Files\Turnip\vulkan\turnip_icd.json`.
+- **Turnip** uses one ARM64X DLL for ARM64, ARM64EC and x64 apps. For an installed copy, both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` point to `C:\Program Files\Turnip\vulkan\turnip_icd.json`.
 - **Zink** runs OpenGL over Vulkan. The ZIP includes ARM64 and ARM64EC libraries. In toolbox option 4, choose D for x64 applications or E for ARM64.
 - The toolbox also lists DXVK and vkd3d-proton. Those libraries are distributed separately from this ZIP.
 

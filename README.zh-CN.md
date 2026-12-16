@@ -1,10 +1,26 @@
-# Mesa Turnip for Snapdragon 8cx Gen 3
+# 给骁龙 8cx Gen 3 用的 Mesa Turnip 显卡驱动
 
 [下载 Windows ARM64 版](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
 
-这个项目把 Mesa 的 Turnip Vulkan 驱动移植到 Windows 11 on Arm，目标设备是搭载 **骁龙 8cx Gen 3（SC8280XP，Adreno 690）** 的电脑。
+**游戏提示需要 Vulkan 1.3，或者模拟器能打开却花屏、偏色？可以试试 Turnip。** 这个项目适用于搭载骁龙 8cx Gen 3（SC8280XP、Adreno 690）的 Windows 11 ARM 电脑。
 
-Turnip 通过高通驱动提供的 `libgsluser.dll` 访问 GPU。请保留设备原有的高通驱动。项目提供的 ARM64X DLL 可以同时供 ARM64、ARM64EC 和 x64 应用使用，三种程序共用一份 Vulkan 驱动清单。
+我们在 Windows 上做了一层连接，让 Mesa 能通过高通原有的驱动调用 GPU。保留原厂驱动就能用，也可以先只给一个游戏试用。
+
+![同一台 Adreno 690 设备上，高通原厂支持 Vulkan 1.1，微软兼容包支持 1.2，Mesa Turnip 支持 1.3。](docs/vulkan-zh.svg)
+
+以我们的华为 MateBook E Go 为例，如果软件要求 Vulkan 1.3，高通原厂驱动和微软兼容包提供的版本都不够，Turnip 能满足这项要求。**版本提高能让软件用上更多图形功能，实际帧率和画面还要看具体应用。**
+
+## 我的软件能受益吗？
+
+打开游戏或模拟器的「图形设置」，找一下「渲染器」或「图形 API」。
+
+| 看到的选项 | 怎么用 |
+| --- | --- |
+| **Vulkan** | 选 Vulkan，用 Turnip 启动，看看之前花屏的地方是否恢复正常。 |
+| **OpenGL** | 需要另外启用包里的 Zink。它通过 Vulkan 运行 OpenGL，测试机上支持 **OpenGL 4.6**。安装后在工具箱选 4，x64 应用选 D，ARM64 应用选 E。 |
+| **只有 DirectX** | 单独打开 Turnip 开关不会生效。如果游戏也提供 Vulkan，请先切换到 Vulkan。 |
+
+**举个例子，Eden 模拟器里的《超级马力欧 奥德赛》**。此前在 ARM64 版 Eden 上测试游戏 1.3.0 时，画面没有花屏，颜色正常，帧率仍能达到 **60 FPS**。我们排查过启动闪退、红蓝颜色颠倒的问题，最后把引发这些问题的两项实验优化默认关闭了。玩这款游戏时，建议在 Eden 里选 **Vulkan**，用**标准模式**启动，别开 Turbo。
 
 ## 先试一个应用
 
@@ -29,7 +45,7 @@ Turnip 通过高通驱动提供的 `libgsluser.dll` 访问 GPU。请保留设备
 
 ## 发布包里有什么
 
-- **Turnip** 提供 Vulkan。安装后，`VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES` 都只需指向 `C:\Program Files\Turnip\vulkan\turnip_icd.json`。
+- **Turnip** 用一个 ARM64X 驱动文件同时支持 ARM64、ARM64EC 和 x64 应用。安装后，`VK_DRIVER_FILES` 和 `VK_ICD_FILENAMES` 都只需指向 `C:\Program Files\Turnip\vulkan\turnip_icd.json`。
 - **Zink** 通过 Vulkan 运行 OpenGL。发布包提供 ARM64 和 ARM64EC 两套 OpenGL 库。工具箱选项 4 中，x64 应用选 D，ARM64 应用选 E。
 - 工具箱还列有 DXVK 和 vkd3d-proton 的部署选项。这个 ZIP 未附带这两个组件。
 

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 306" role="img" aria-labelledby="title">
+<title id="title">Vulkan support on the same laptop</title>
+<rect width="960" height="306" rx="20" fill="#101c31"/>
+<g font-family="Segoe UI, Microsoft YaHei, sans-serif">
+<text x="30" y="47" font-size="29" font-weight="700" fill="#ffffff">Vulkan support on the same laptop</text>
+<text x="31" y="78" font-size="19" fill="#bdcce3">HUAWEI MateBook E Go  /  Snapdragon 8cx Gen 3  /  Adreno 690</text>
+<g transform="translate(28 102)">
+<rect width="293" height="176" rx="13" fill="#20324c"/>
+<text x="18" y="39" font-size="19" fill="#d4e0f0">Qualcomm driver</text>
+<text x="16" y="103" font-size="43" font-weight="700" fill="#f0f6ff">Vulkan 1.1</text>
+<text x="19" y="148" font-size="22" fill="#f0f6ff">Adreno</text>
+</g>
+<g transform="translate(333 102)">
+<rect width="293" height="176" rx="13" fill="#20324c"/>
+<text x="18" y="39" font-size="19" fill="#d4e0f0">Microsoft compatibility pack</text>
+<text x="16" y="103" font-size="43" font-weight="700" fill="#f0f6ff">Vulkan 1.2</text>
+<text x="19" y="148" font-size="22" fill="#f0f6ff">DZN</text>
+</g>
+<g transform="translate(638 102)">
+<rect width="293" height="176" rx="13" fill="#123f43"/>
+<text x="18" y="39" font-size="19" fill="#d4e0f0">This project</text>
+<text x="16" y="103" font-size="43" font-weight="700" fill="#62eed0">Vulkan 1.3</text>
+<text x="19" y="148" font-size="22" fill="#62eed0">Mesa Turnip</text>
+</g>
+</g>
+</svg>
