@@ -8,10 +8,12 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <memory>
 #include <new>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string>
 #include <vector>
 
 #include "tu_buffer.h"
@@ -46,6 +48,49 @@ struct wddm_submit_diagnostic {
    uint32_t signal_count;
 };
 
+static constexpr size_t wddm_pm4_max_submits = 64;
+static constexpr size_t wddm_pm4_pinned_submits = 32;
+static constexpr size_t wddm_pm4_max_ibs = 16;
+static constexpr size_t wddm_pm4_max_ib_bytes = 32 * 1024;
+static constexpr size_t wddm_pm4_max_submit_bytes = 64 * 1024;
+static constexpr uint32_t wddm_pm4_max_syncs = 8;
+
+struct wddm_pm4_ib {
+   uint64_t iova;
+   uint32_t full_size;
+   size_t copied_bytes;
+};
+
+struct wddm_pm4_sync {
+   D3DKMT_HANDLE handle;
+   bool is_timeline;
+   uint64_t cpu_value_before_submit;
+   uint64_t value;
+};
+
+struct wddm_pm4_submit {
+   wddm_submit_diagnostic info;
+   const volatile uint64_t *completion_cpu;
+   uint64_t completed_before_submit;
+   wddm_pm4_sync waits[wddm_pm4_max_syncs];
+   wddm_pm4_sync signals[wddm_pm4_max_syncs];
+   wddm_pm4_ib ibs[wddm_pm4_max_ibs];
+   uint32_t dwords[wddm_pm4_max_submit_bytes / sizeof(uint32_t)];
+};
+
+struct wddm_pm4_ring {
+   wddm_pm4_ring()
+   {
+      for (size_t i = 0; i < wddm_pm4_max_submits; i++)
+         order[i] = i;
+   }
+
+   size_t count = 0;
+   /* Reorder slots without moving their PM4 payloads. */
+   size_t order[wddm_pm4_max_submits];
+   wddm_pm4_submit submits[wddm_pm4_max_submits];
+};
+
 struct tu_wddm_device {
    D3DKMT_HANDLE handle;
    D3DKMT_CREATEPAGINGQUEUE paging;
@@ -56,6 +101,9 @@ struct tu_wddm_device {
    std::vector<wddm_retired_bo> retired;
    bool log_failures;
    wddm_submit_diagnostic last_submit;
+   /* Protected by retire_lock. Ownership passes to the first hang reporter. */
+   std::unique_ptr<wddm_pm4_ring> pm4_ring;
+   bool hang_dumped = false;
 };
 
 struct wddm_sync {
@@ -461,6 +509,13 @@ wddm_device_init(struct tu_device *device)
    if (!w)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    w->log_failures = getenv("TU_WDDM_FAILURE_LOG") != NULL;
+   if (w->log_failures) {
+      w->pm4_ring.reset(new (std::nothrow) wddm_pm4_ring);
+      if (!w->pm4_ring) {
+         delete w;
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
    if (device->vk.enabled_extensions.KHR_external_memory_win32) {
       LUID luid;
       memcpy(&luid, device->physical_device->device_luid, sizeof(luid));
@@ -939,6 +994,59 @@ wddm_timestamp(struct tu_device *dev, uint64_t *value)
 }
 
 static int wddm_suspend_count(struct tu_device *, uint64_t *value) { *value = 0; return 0; }
+
+static void
+wddm_dump_pm4_syncs(FILE *file, const char *kind, const wddm_pm4_sync *syncs,
+                   uint32_t count)
+{
+   for (uint32_t i = 0; i < MIN2(count, wddm_pm4_max_syncs); i++) {
+      const auto &sync = syncs[i];
+      fprintf(file, "  %s[%u] handle=%u is_timeline=%u cpu_value_before_submit=%llu "
+                    "%s_value=%llu\n",
+              kind, i, sync.handle, (unsigned)sync.is_timeline,
+              (unsigned long long)sync.cpu_value_before_submit, kind,
+              (unsigned long long)sync.value);
+   }
+}
+
+static void
+wddm_dump_pm4(const wddm_pm4_ring &ring, D3DKMT_HANDLE device)
+{
+   const char *path = getenv("TU_WDDM_FAILURE_LOG");
+   if (!path)
+      return;
+   const std::string dump_path = std::string(path) + ".pm4.txt";
+   FILE *file = fopen(dump_path.c_str(), "a");
+   if (!file)
+      return;
+
+   fprintf(file, "device=%u submissions=%zu\n", device, ring.count);
+   for (size_t i = 0; i < ring.count; i++) {
+      const auto &submit = ring.submits[ring.order[i]];
+      const auto &info = submit.info;
+      const size_t captured_ibs = MIN2(info.ib_count, wddm_pm4_max_ibs);
+      fprintf(file, "submit_number=%u context=%u fence=%llu completed_before_submit=%llu "
+                    "wait_count=%u signal_count=%u ib_count=%zu total_bytes=%llu captured_ibs=%zu\n",
+              info.number, info.context, (unsigned long long)info.fence,
+              (unsigned long long)submit.completed_before_submit, info.wait_count,
+              info.signal_count, info.ib_count, (unsigned long long)info.ib_bytes,
+              captured_ibs);
+      wddm_dump_pm4_syncs(file, "wait", submit.waits, info.wait_count);
+      wddm_dump_pm4_syncs(file, "signal", submit.signals, info.signal_count);
+      const uint32_t *dwords = submit.dwords;
+      for (size_t j = 0; j < captured_ibs; j++) {
+         const auto &ib = submit.ibs[j];
+         fprintf(file, "  IB[%zu] iova=0x%llx full_size=%u copied_bytes=%zu\n",
+                 j, (unsigned long long)ib.iova, ib.full_size, ib.copied_bytes);
+         const size_t count = ib.copied_bytes / sizeof(*dwords);
+         for (size_t k = 0; k < count; k++)
+            fprintf(file, "%s0x%08x%c", k % 8 == 0 ? "    " : "", *dwords++,
+                    k % 8 == 7 || k + 1 == count ? '\n' : ' ');
+      }
+   }
+   fclose(file);
+}
+
 static VkResult wddm_check_status(struct tu_device *dev)
 {
    D3DKMT_GETDEVICESTATE state = {};
@@ -948,6 +1056,14 @@ static VkResult wddm_check_status(struct tu_device *dev)
    if (status < 0 || state.ExecutionState != D3DKMT_DEVICEEXECUTION_ACTIVE) {
       auto w = dev->wddm;
       if (w->log_failures) {
+         std::unique_ptr<wddm_pm4_ring> snapshot;
+         AcquireSRWLockExclusive(&w->retire_lock);
+         if (!w->hang_dumped) {
+            w->hang_dumped = true;
+            snapshot = std::move(w->pm4_ring);
+         }
+         ReleaseSRWLockExclusive(&w->retire_lock);
+
          wddm_log_failure("GetDeviceState", status, state.ExecutionState);
          D3DKMT_GETDEVICESTATE fault = {};
          fault.hDevice = state.hDevice;
@@ -971,6 +1087,8 @@ static VkResult wddm_check_status(struct tu_device *dev)
                             (unsigned long long)fault.PageFaultState.FaultedVirtualAddress,
                             (unsigned)fault.PageFaultState.FaultedPipelineStage,
                             (unsigned long long)fault.PageFaultState.FaultedPrimitiveAPISequenceNumber);
+         if (snapshot)
+            wddm_dump_pm4(*snapshot, state.hDevice);
       }
       return vk_device_set_lost(&dev->vk, "WDDM device is not active");
    }
@@ -979,6 +1097,81 @@ static VkResult wddm_check_status(struct tu_device *dev)
 
 
 using wddm_submit = std::vector<struct tu_cs_entry>;
+
+static void
+wddm_record_pm4(wddm_pm4_ring &ring, const wddm_submit_diagnostic &info,
+                const wddm_sync &completion, const wddm_submit &entries,
+                const struct vk_sync_wait *waits, const struct vk_sync_signal *signals)
+{
+   const uint64_t completed_before_submit = *completion.cpu;
+   size_t pending = 0;
+   for (size_t i = 0; i < ring.count; i++) {
+      const auto &previous = ring.submits[ring.order[i]];
+      /* Completion values are local to a queue. UINT64_MAX indicates loss. */
+      const uint64_t completed = previous.completion_cpu == completion.cpu ?
+         completed_before_submit : *previous.completion_cpu;
+      if (completed != UINT64_MAX && previous.info.fence <= completed)
+         continue;
+      std::swap(ring.order[pending++], ring.order[i]);
+   }
+   ring.count = pending;
+   if (ring.count == wddm_pm4_max_submits) {
+      /* Preserve the first 32 pending submits and roll the remaining slots. */
+      std::rotate(ring.order + wddm_pm4_pinned_submits,
+                  ring.order + wddm_pm4_pinned_submits + 1,
+                  ring.order + ring.count);
+      ring.count--;
+   }
+
+   auto &submit = ring.submits[ring.order[ring.count++]];
+   submit.info = info;
+   submit.completion_cpu = completion.cpu;
+   submit.completed_before_submit = completed_before_submit;
+
+   for (uint32_t i = 0; i < MIN2(info.wait_count, wddm_pm4_max_syncs); i++) {
+      const auto *sync = (const wddm_sync *)waits[i].sync;
+      const bool is_timeline = sync->base.flags & VK_SYNC_IS_TIMELINE;
+      uint64_t value = is_timeline ? waits[i].wait_value : sync->target;
+      if (!is_timeline) {
+         for (uint32_t j = 0; j < i; j++)
+            value += waits[j].sync == &sync->base;
+      }
+      submit.waits[i] = {sync->handle, is_timeline, *sync->cpu, value};
+   }
+
+   for (uint32_t i = 0; i < MIN2(info.signal_count, wddm_pm4_max_syncs); i++) {
+      const auto *sync = (const wddm_sync *)signals[i].sync;
+      const bool is_timeline = sync->base.flags & VK_SYNC_IS_TIMELINE;
+      uint64_t value = is_timeline ? signals[i].signal_value : sync->target;
+      if (!is_timeline) {
+         /* Each GPU wait on this binary sync advances its signal target. */
+         for (uint32_t j = 0; j < info.wait_count; j++)
+            value += waits[j].sync == &sync->base;
+      }
+      submit.signals[i] = {sync->handle, is_timeline, *sync->cpu, value};
+   }
+
+   size_t stored_bytes = 0;
+   for (size_t i = 0; i < MIN2(entries.size(), wddm_pm4_max_ibs); i++) {
+      const auto &entry = entries[i];
+      auto &ib = submit.ibs[i];
+      ib = {entry.bo->iova + entry.offset, entry.size, 0};
+      const auto *map = static_cast<const uint8_t *>(entry.bo->map);
+      if (!map || entry.offset >= entry.bo->size)
+         continue;
+
+      size_t bytes = MIN2(entry.size, wddm_pm4_max_ib_bytes);
+      bytes = MIN2(bytes, entry.bo->size - entry.offset);
+      bytes = MIN2(bytes, wddm_pm4_max_submit_bytes - stored_bytes);
+      ib.copied_bytes = bytes - bytes % sizeof(uint32_t);
+      if (ib.copied_bytes) {
+         memcpy(submit.dwords + stored_bytes / sizeof(uint32_t),
+                map + entry.offset, ib.copied_bytes);
+         stored_bytes += ib.copied_bytes;
+      }
+   }
+}
+
 static void *wddm_submit_create(struct tu_device *) { return new wddm_submit; }
 static void wddm_submit_finish(struct tu_device *, void *submit) { delete (wddm_submit *)submit; }
 static void wddm_submit_add(struct tu_device *, void *submit, struct tu_cs_entry *entries, unsigned count)
@@ -1028,6 +1221,9 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
          bytes += entry.size;
       w->last_submit = {dev->submit_count + 1, queue->msm_queue_id,
                         entries->size(), bytes, final_fence, wait_count, signal_count};
+      if (w->pm4_ring)
+         wddm_record_pm4(*w->pm4_ring, w->last_submit, *completion, *entries,
+                         waits, signals);
    }
    ReleaseSRWLockExclusive(&w->retire_lock);
 
