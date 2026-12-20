@@ -604,10 +604,11 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -355,6 +355,18 @@
+@@ -354,6 +354,33 @@ tu_emit_rt_workaround(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_RT_WA_END);
  }
  
- template <chip CHIP>
++template <chip CHIP>
 +static bool
 +tu_a690_clean_color_cache(const struct tu_cmd_buffer *cmd_buffer)
 +{
@@ -616,24 +617,39 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +
 +   /* Keep the targeted per-draw color clean confirmed on A690. */
 +   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
-+   return enabled;
++   if (!enabled)
++      return false;
++
++   /* Only force a color clean for subpasses with a color attachment.
++    * This also covers legacy and dynamic rendering inheritance.
++    */
++   const auto subpass = cmd_buffer->state.subpass;
++   if (!cmd_buffer->state.pass || !subpass)
++      return false;
++
++   for (unsigned i = 0; i < subpass->color_count; i++) {
++      if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
++         return true;
++   }
++
++   return false;
 +}
 +
-+template <chip CHIP>
+ template <chip CHIP>
  static void
  tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
-                  struct tu_cs *cs,
-@@ -362,6 +374,9 @@
- {
+@@ -363,6 +390,10 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
     BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
     cache->flush_bits = 0;
-+
-+   if (tu_a690_clean_color_cache<CHIP>(cmd_buffer))
-+      flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
  
++   if (cache == &cmd_buffer->state.renderpass_cache &&
++       tu_a690_clean_color_cache<CHIP>(cmd_buffer))
++      flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
++
     if (TU_DEBUG(FLUSHALL))
        flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
-@@ -629,7 +644,8 @@
+ 
+@@ -629,7 +660,8 @@ void
  tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
  {
     if (!cmd_buffer->state.renderpass_cache.flush_bits &&
@@ -643,7 +659,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
  
     struct tu_cs *cs = &cmd_buffer->draw_cs;
-@@ -727,7 +743,7 @@
+@@ -727,7 +759,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .color_offset = color_offset
        ));
     } else if (CHIP == A6XX) {
@@ -652,7 +668,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
           .gmem_fast_clear_disable =
              !dev->physical_device->info->props.has_gmem_fast_clear,
           .concurrent_resolve =
-@@ -738,7 +754,24 @@
+@@ -738,7 +770,24 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .depth_offset = depth_offset,
           .color_cache_size = color_cache_size,
           .color_offset = color_offset
@@ -678,7 +694,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  }
  
-@@ -1412,6 +1445,14 @@
+@@ -1412,6 +1461,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
        return true;
     }
  
@@ -693,12 +709,10 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return vsc->binning_possible && vsc->binning_useful;
  }
  
-@@ -1486,6 +1527,31 @@
-       cmd->state.rp.force_render_mode_reason =
-          "Too many tiles and HW binning is not possible";
+@@ -1488,6 +1545,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
        return true;
-+   }
-+
+    }
+ 
 +   static int sel_gmem = -1;
 +   if (sel_gmem < 0) {
 +      const char *e = getenv("TU_SELECTIVE_GMEM");
@@ -722,10 +736,12 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +      }
 +      cmd->state.rp.force_render_mode_reason = use_gmem ? "TU_SELECTIVE_GMEM" : "TU_SELECTIVE_SYSMEM";
 +      return !use_gmem;
-    }
- 
++   }
++
     tu_autotune::render_mode optimal_mode =
-@@ -2326,6 +2392,11 @@
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+ 
+@@ -2326,6 +2408,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
           tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
           tu_cond_exec_end(cs);
        }
@@ -737,7 +753,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     if (CHIP == A7XX) {
-@@ -6598,6 +6669,7 @@
+@@ -6598,6 +6685,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
           cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
@@ -745,7 +761,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
           switch (secondary->state.suspend_resume) {
           case SR_NONE:
-@@ -7179,6 +7251,7 @@
+@@ -7179,6 +7267,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
     cmd->state.pass = pass;
     cmd->state.subpass = pass->subpasses;
     cmd->state.framebuffer = fb;
@@ -753,7 +769,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                        pRenderPassBegin->pNext);
     cmd->state.fdm_per_layer = pass->has_layered_fdm;
-@@ -7311,6 +7384,7 @@
+@@ -7311,6 +7400,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
@@ -761,7 +777,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                        pRenderingInfo->pNext);
     cmd->state.fdm_per_layer =
-@@ -7624,13 +7698,13 @@
+@@ -7624,13 +7714,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
                      const struct tu_subpass *subpass,
                      const struct tu_subpass *new_subpass)
  {
@@ -779,7 +795,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
     }
  
-@@ -7639,6 +7713,22 @@
+@@ -7639,6 +7729,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
      * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
      * so if they become active again, we reuse its old state.
      */
@@ -802,7 +818,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
        tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
     }
-@@ -8248,8 +8338,7 @@
+@@ -8248,8 +8354,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
     uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
     if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
@@ -812,7 +828,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
  }
  
-@@ -9842,7 +9931,15 @@
+@@ -9842,7 +9947,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -829,7 +845,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint16_t *local_size = shader->variant->local_size;
     const uint32_t *num_groups = info->blocks;
-@@ -9961,8 +10058,19 @@
+@@ -9961,8 +10074,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
                                                        .localsizez = last_local_size[2] - 1));
        }
     } else {
