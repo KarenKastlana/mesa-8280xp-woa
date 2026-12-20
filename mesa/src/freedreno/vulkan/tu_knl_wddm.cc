@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <vector>
 
+#include "tu_buffer.h"
 #include "tu_device.h"
+#include "tu_image.h"
 #include "tu_knl.h"
 #include "tu_cs.h"
 #include "util/os_time.h"
@@ -73,24 +75,58 @@ wddm_log_failure(const char *operation, NTSTATUS status, uint32_t detail)
                        operation, (unsigned long)status, detail);
 }
 
-static bool
-wddm_d3d12_buffer_desc(struct tu_device *dev, HANDLE handle,
-                      D3D12_RESOURCE_DESC *desc)
+static VkFormat
+wddm_d3d12_image_format(DXGI_FORMAT format)
 {
-   ComPtr<ID3D12Resource> resource;
+   switch (format) {
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+      return VK_FORMAT_B8G8R8A8_UNORM;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return VK_FORMAT_B8G8R8A8_SRGB;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+static bool
+wddm_d3d12_resource_desc(struct tu_device *dev, HANDLE handle,
+                         ComPtr<ID3D12Resource> &resource, D3D12_RESOURCE_DESC *desc)
+{
    auto &d3d = dev->wddm->external_memory_device;
    if (!d3d || !handle ||
        FAILED(d3d->OpenSharedHandle(handle, IID_PPV_ARGS(&resource))))
       return false;
+
    D3D12_HEAP_PROPERTIES heap = {};
    D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE;
    *desc = resource->GetDesc();
-   return desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-          desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
-          SUCCEEDED(resource->GetHeapProperties(&heap, &flags)) &&
-          heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
-          (flags & D3D12_HEAP_FLAG_SHARED) &&
-          !(flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
+   if (desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
+       FAILED(resource->GetHeapProperties(&heap, &flags)) ||
+       heap.Type != D3D12_HEAP_TYPE_DEFAULT || !(flags & D3D12_HEAP_FLAG_SHARED))
+      return false;
+
+   const bool cross_adapter = flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER;
+   if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+      return !cross_adapter && desc->Width <= UINT32_MAX - 65535;
+
+   if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+       !cross_adapter || !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) ||
+       desc->MipLevels != 1 || desc->DepthOrArraySize != 1 ||
+       desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality != 0 ||
+       wddm_d3d12_image_format(desc->Format) == VK_FORMAT_UNDEFINED)
+      return false;
+
+   /* OpenSharedHandle can also open a cross-adapter resource from another
+    * adapter. The imported texture must have been allocated by this KMD.
+    */
+   D3DKMT_GETSHAREDRESOURCEADAPTERLUID origin = {};
+   origin.hNtHandle = handle;
+   return D3DKMTGetSharedResourceAdapterLuid(&origin) >= 0 &&
+          !memcmp(&origin.AdapterLuid, dev->physical_device->device_luid, VK_LUID_SIZE);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -100,10 +136,10 @@ wddm_GetMemoryWin32HandlePropertiesKHR(VkDevice device,
                                       VkMemoryWin32HandlePropertiesKHR *properties)
 {
    VK_FROM_HANDLE(tu_device, dev, device);
+   ComPtr<ID3D12Resource> resource;
    D3D12_RESOURCE_DESC desc;
    if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
-       !wddm_d3d12_buffer_desc(dev, handle, &desc) ||
-       desc.Width > UINT32_MAX - 65535)
+       !wddm_d3d12_resource_desc(dev, handle, resource, &desc))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    properties->memoryTypeBits = dev->physical_device->wddm_external_memory_types;
    return VK_SUCCESS;
@@ -548,17 +584,33 @@ wddm_bo_release(struct tu_device *dev, struct tu_bo *bo)
 }
 
 VkResult
-tu_wddm_import_buffer(struct tu_device *dev, struct vk_object_base *base,
-                      HANDLE handle, uint64_t width, struct tu_bo **out)
+tu_wddm_import_resource(struct tu_device *dev, struct vk_object_base *base,
+                        HANDLE handle, const struct tu_buffer *buffer,
+                        const struct tu_image *image, struct tu_bo **out)
 {
+   ComPtr<ID3D12Resource> d3d_resource;
    D3D12_RESOURCE_DESC desc;
-   if (!wddm_d3d12_buffer_desc(dev, handle, &desc) ||
-       desc.Width != width || desc.Width > UINT32_MAX - 65535)
+   if (!wddm_d3d12_resource_desc(dev, handle, d3d_resource, &desc))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   uint64_t required_size;
+   if (image) {
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+          desc.Width != image->vk.extent.width || desc.Height != image->vk.extent.height ||
+          wddm_d3d12_image_format(desc.Format) != image->vk.format)
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+      required_size = align64(image->total_size, image->layout[0].base_align);
+   } else {
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width != buffer->vk.size)
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+      required_size = buffer->vk.size;
+   }
 
    auto allocation_info =
       dev->wddm->external_memory_device->GetResourceAllocationInfo(0, 1, &desc);
-   if (allocation_info.SizeInBytes < width || allocation_info.SizeInBytes > UINT32_MAX ||
+   if (allocation_info.SizeInBytes < required_size || allocation_info.SizeInBytes > UINT32_MAX ||
        (allocation_info.SizeInBytes & 4095))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
@@ -623,12 +675,13 @@ tu_wddm_import_buffer(struct tu_device *dev, struct vk_object_base *base,
    if (status < 0) {
       wddm_bo_release(dev, bo);
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "WDDM shared buffer mapping/residency: 0x%lx", status);
+                       "WDDM shared resource mapping/residency: 0x%lx", status);
    }
 
    bo->refcnt = 1;
    bo->base = base;
-   bo->name = tu_debug_bos_add(dev, bo->size, "D3D12 shared buffer");
+   bo->name = tu_debug_bos_add(dev, bo->size,
+                              image ? "D3D12 shared image" : "D3D12 shared buffer");
    tu_dump_bo_init(dev, bo);
    *out = bo;
    return VK_SUCCESS;

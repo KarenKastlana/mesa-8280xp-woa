@@ -3858,18 +3858,23 @@ tu_AllocateMemory(VkDevice _device,
    if (win32_info && win32_info->handleType) {
       const VkMemoryDedicatedAllocateInfo *dedicated =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-      struct tu_buffer *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : NULL;
+      const struct tu_buffer *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : NULL;
+      const struct tu_image *image = dedicated ? tu_image_from_handle(dedicated->image) : NULL;
       if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
           win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
-          !win32_info->handle || win32_info->name || !buffer || !buffer->wddm_external ||
+          !win32_info->handle || win32_info->name ||
+          (buffer && image) || (!buffer && !image) ||
+          (buffer && !buffer->wddm_external) ||
+          (image && (image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
+                     image->vk.tiling != VK_IMAGE_TILING_LINEAR)) ||
           mem->vk.export_handle_types || (flags_info && flags_info->flags) ||
           pAllocateInfo->memoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
           !(device->physical_device->wddm_external_memory_types &
             (1u << pAllocateInfo->memoryTypeIndex))) {
          result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       } else {
-         result = tu_wddm_import_buffer(device, &mem->vk.base, win32_info->handle,
-                                       buffer->vk.size, &mem->bo);
+         result = tu_wddm_import_resource(device, &mem->vk.base, win32_info->handle,
+                                         buffer, image, &mem->bo);
          if (result == VK_SUCCESS)
             mem->size = mem->vk.size = mem->bo->size;
       }

@@ -523,6 +523,32 @@ format_list_ubwc_possible(struct tu_device *dev,
    return true;
 }
 
+#ifdef TU_HAS_WDDM
+bool
+tu_wddm_external_image_supported(const struct tu_physical_device *physical,
+                                 VkFormat format, VkImageType type,
+                                 VkImageTiling tiling, VkImageCreateFlags flags,
+                                 VkImageUsageFlags usage)
+{
+   if (!physical->wddm_external_memory_types || type != VK_IMAGE_TYPE_2D ||
+       tiling != VK_IMAGE_TILING_LINEAR || flags ||
+       (usage & (VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
+                 VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT)))
+      return false;
+
+   switch (format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return true;
+   default:
+      return false;
+   }
+}
+#endif
+
 template <chip CHIP>
 VkResult
 tu_image_init(struct tu_device *device, struct tu_image *image,
@@ -540,6 +566,28 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    case TU_IMAGE_ID_NONE:
       break;
    }
+
+#ifdef TU_HAS_WDDM
+   const bool wddm_external = image->vk.external_handle_types &
+                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+   VkSubresourceLayout wddm_layout = {};
+   if (wddm_external) {
+      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
+          image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
+          !tu_wddm_external_image_supported(device->physical_device, image->vk.format,
+                                            image->vk.image_type, pCreateInfo->tiling,
+                                            image->vk.create_flags, image->vk.usage) ||
+          image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
+          image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->vk.extent.depth != 1)
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+      /* QCT 4.49 places 32-bit ROW_MAJOR texels at allocation offset zero
+       * and aligns each row to 128 bytes.
+       */
+      wddm_layout.rowPitch = align(image->vk.extent.width * 4, 128);
+      plane_layouts = &wddm_layout;
+   }
+#endif
 
    bool ubwc_enabled = true;
    bool force_linear_tile = false;
@@ -812,6 +860,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
                              &params, plane_layouts ? &plane_layout : NULL)) {
          assert(plane_layouts); /* can only fail with explicit layout */
+#ifdef TU_HAS_WDDM
+         if (wddm_external)
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#endif
          return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
       }
 
@@ -1226,6 +1278,12 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
       .alignment = alignment,
       .memoryTypeBits = (1 << type_count) - 1,
    };
+
+#ifdef TU_HAS_WDDM
+   if (image->vk.external_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+      pMemoryRequirements->memoryRequirements.memoryTypeBits =
+         dev->physical_device->wddm_external_memory_types;
+#endif
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
       switch (sType) {

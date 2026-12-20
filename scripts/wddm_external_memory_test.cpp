@@ -1,4 +1,4 @@
-/* SC8280XP D3D12/Vulkan buffer sharing and staged texture transfers. */
+/* SC8280XP D3D12/Vulkan buffer sharing and texture transfers. */
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
 #include <d3d12.h>
@@ -33,6 +33,283 @@ struct ScopedHandle {
 static uint32_t pattern(uint32_t index)
 {
    return 0x690000ffu ^ (index * 0x9e3779b9u) ^ (index >> 5);
+}
+
+static int run_direct_texture(ID3D12Device *d3d, VkPhysicalDevice physical,
+                              VkDevice device, uint32_t family,
+                              PFN_vkGetMemoryWin32HandlePropertiesKHR properties,
+                              uint32_t width, uint32_t height)
+{
+   const auto handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+   D3D12_HEAP_PROPERTIES heap{};
+   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+   heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+   D3D12_RESOURCE_DESC desc{};
+   desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+   desc.Width = width;
+   desc.Height = height;
+   desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+   desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
+                D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+   ComPtr<ID3D12Resource> shared;
+   REQUIRE(SUCCEEDED(d3d->CreateCommittedResource(&heap,
+      D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+      &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&shared))));
+   ScopedHandle handle;
+   REQUIRE(SUCCEEDED(d3d->CreateSharedHandle(shared.Get(), nullptr, GENERIC_ALL,
+                                            nullptr, &handle.value)));
+   VkMemoryWin32HandlePropertiesKHR handle_props{
+      VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+   VK_OK(properties(device, handle_type, handle.value, &handle_props));
+
+   VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+                                            nullptr, handle_type};
+   VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external, 0, VK_IMAGE_TYPE_2D,
+      VK_FORMAT_R8G8B8A8_UNORM, {width, height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+      VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+   VkImage image;
+   VK_OK(vkCreateImage(device, &create, nullptr, &image));
+   const VkImageSubresource subresource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+   VkSubresourceLayout layout;
+   vkGetImageSubresourceLayout(device, image, &subresource, &layout);
+   REQUIRE(layout.offset == 0 && layout.rowPitch == ((width * 4 + 127) & ~127u));
+   VkMemoryDedicatedRequirements dedicated_req{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+   VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated_req};
+   VkImageMemoryRequirementsInfo2 req_info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+                                           nullptr, image};
+   vkGetImageMemoryRequirements2(device, &req_info, &req);
+   REQUIRE(dedicated_req.requiresDedicatedAllocation);
+   REQUIRE(req.memoryRequirements.memoryTypeBits == handle_props.memoryTypeBits);
+
+   VkPhysicalDeviceMemoryProperties memory_props;
+   vkGetPhysicalDeviceMemoryProperties(physical, &memory_props);
+   uint32_t import_type = 0;
+   while (import_type < memory_props.memoryTypeCount &&
+          !(handle_props.memoryTypeBits & (1u << import_type)))
+      ++import_type;
+   REQUIRE(import_type < memory_props.memoryTypeCount);
+   VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                           nullptr, image, VK_NULL_HANDLE};
+   VkImportMemoryWin32HandleInfoKHR import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+                                           &dedicated, handle_type, handle.value};
+   VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import,
+                              req.memoryRequirements.size, import_type};
+   VkDeviceMemory imported;
+   VK_OK(vkAllocateMemory(device, &alloc, nullptr, &imported));
+   VK_OK(vkBindImageMemory(device, image, imported, 0));
+
+   D3D12_RESOURCE_DESC unknown_desc = desc;
+   unknown_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   unknown_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+   ComPtr<ID3D12Resource> unknown;
+   REQUIRE(SUCCEEDED(d3d->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED,
+      &unknown_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&unknown))));
+   ScopedHandle unknown_handle;
+   REQUIRE(SUCCEEDED(d3d->CreateSharedHandle(unknown.Get(), nullptr, GENERIC_ALL,
+                                            nullptr, &unknown_handle.value)));
+   REQUIRE(properties(device, handle_type, unknown_handle.value, &handle_props) ==
+           VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   VkDeviceMemory rejected;
+   import.handle = unknown_handle.value;
+   REQUIRE(vkAllocateMemory(device, &alloc, nullptr, &rejected) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   import.handle = handle.value;
+   for (unsigned mismatch = 0; mismatch < 3; ++mismatch) {
+      VkImageCreateInfo wrong = create;
+      wrong.extent.width += mismatch == 0;
+      wrong.extent.height += mismatch == 1;
+      if (mismatch == 2)
+         wrong.format = VK_FORMAT_R8G8B8A8_SRGB;
+      VK_OK(vkCreateImage(device, &wrong, nullptr, &dedicated.image));
+      VkMemoryRequirements wrong_req;
+      vkGetImageMemoryRequirements(device, dedicated.image, &wrong_req);
+      alloc.allocationSize = wrong_req.size;
+      REQUIRE(vkAllocateMemory(device, &alloc, nullptr, &rejected) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      vkDestroyImage(device, dedicated.image, nullptr);
+   }
+   VkImage rejected_image;
+   create.tiling = VK_IMAGE_TILING_OPTIMAL;
+   REQUIRE(vkCreateImage(device, &create, nullptr, &rejected_image) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   handle.close();
+   std::puts("Rejected UNKNOWN layout, mismatched extent/format and optimal Vulkan tiling");
+
+   // Private host endpoints supply and verify pixels. Only the texture is shared.
+   D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+   d3d->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, nullptr);
+   const UINT row_pitch = footprint.Footprint.RowPitch;
+   const D3D12_RANGE data_range{0, SIZE_T(row_pitch) * height};
+   const D3D12_RANGE no_reads{0, 0};
+   D3D12_RESOURCE_DESC buffer{};
+   buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+   buffer.Width = data_range.End;
+   buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+   buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+   ComPtr<ID3D12Resource> upload, readback;
+   heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+   REQUIRE(SUCCEEDED(d3d->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))));
+   heap.Type = D3D12_HEAP_TYPE_READBACK;
+   REQUIRE(SUCCEEDED(d3d->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+   void *mapped;
+   REQUIRE(SUCCEEDED(upload->Map(0, &no_reads, &mapped)));
+   auto words = static_cast<uint32_t *>(mapped);
+   for (uint32_t y = 0; y < height; ++y)
+      for (uint32_t x = 0; x < width; ++x)
+         words[y * (row_pitch / 4) + x] = pattern(y * width + x);
+   upload->Unmap(0, &data_range);
+
+   ComPtr<ID3D12CommandQueue> d3d_queue;
+   ComPtr<ID3D12CommandAllocator> allocator;
+   ComPtr<ID3D12GraphicsCommandList> list;
+   ComPtr<ID3D12Fence> fence;
+   ScopedHandle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+   D3D12_COMMAND_QUEUE_DESC queue_desc{};
+   REQUIRE(event.value);
+   REQUIRE(SUCCEEDED(d3d->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&d3d_queue))));
+   REQUIRE(SUCCEEDED(d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(&allocator))));
+   REQUIRE(SUCCEEDED(d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
+                                            nullptr, IID_PPV_ARGS(&list))));
+   REQUIRE(SUCCEEDED(d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+   const auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+      D3D12_RESOURCE_BARRIER barrier{};
+      barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barrier.Transition = {shared.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+      list->ResourceBarrier(1, &barrier);
+   };
+   const auto submit_d3d = [&](uint64_t value) -> int {
+      REQUIRE(SUCCEEDED(list->Close()));
+      ID3D12CommandList *commands[] = {list.Get()};
+      d3d_queue->ExecuteCommandLists(1, commands);
+      REQUIRE(SUCCEEDED(d3d_queue->Signal(fence.Get(), value)));
+      REQUIRE(SUCCEEDED(fence->SetEventOnCompletion(value, event.value)));
+      REQUIRE(WaitForSingleObject(event.value, 5000) == WAIT_OBJECT_0 &&
+              fence->GetCompletedValue() == value);
+      return 0;
+   };
+   D3D12_TEXTURE_COPY_LOCATION texture_location{};
+   texture_location.pResource = shared.Get();
+   texture_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   D3D12_TEXTURE_COPY_LOCATION buffer_location{};
+   buffer_location.pResource = upload.Get();
+   buffer_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+   buffer_location.PlacedFootprint = footprint;
+   transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+   list->CopyTextureRegion(&texture_location, 0, 0, 0, &buffer_location, nullptr);
+   transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+   if (int result = submit_d3d(1))
+      return result;
+
+   const VkDeviceSize size = VkDeviceSize(width) * height * 4;
+   VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+   VkBuffer destination;
+   VK_OK(vkCreateBuffer(device, &buffer_info, nullptr, &destination));
+   VkMemoryRequirements buffer_req;
+   vkGetBufferMemoryRequirements(device, destination, &buffer_req);
+   const auto cpu_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t cpu_type = 0;
+   while (cpu_type < memory_props.memoryTypeCount &&
+          (!(buffer_req.memoryTypeBits & (1u << cpu_type)) ||
+           (memory_props.memoryTypes[cpu_type].propertyFlags & cpu_flags) != cpu_flags))
+      ++cpu_type;
+   REQUIRE(cpu_type < memory_props.memoryTypeCount);
+   VkMemoryAllocateInfo readback_alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr,
+                                       buffer_req.size, cpu_type};
+   VkDeviceMemory vk_readback;
+   VK_OK(vkAllocateMemory(device, &readback_alloc, nullptr, &vk_readback));
+   VK_OK(vkBindBufferMemory(device, destination, vk_readback, 0));
+
+   VkCommandPool pool;
+   VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, family};
+   VK_OK(vkCreateCommandPool(device, &pool_info, nullptr, &pool));
+   VkCommandBuffer cb;
+   VkCommandBufferAllocateInfo cb_alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                         nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+   VK_OK(vkAllocateCommandBuffers(device, &cb_alloc, &cb));
+   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   VK_OK(vkBeginCommandBuffer(cb, &begin));
+   const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+   const auto image_barrier = [&](VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                                  VkAccessFlags before, VkAccessFlags after,
+                                  uint32_t src_family, uint32_t dst_family) {
+      VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, before, after,
+         VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, src_family, dst_family, image, range};
+      vkCmdPipelineBarrier(cb, src, dst, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+   };
+   image_barrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 0, VK_ACCESS_TRANSFER_READ_BIT, VK_QUEUE_FAMILY_EXTERNAL, family);
+   const VkBufferImageCopy copy{
+      0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {width, height, 1}};
+   vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, destination, 1, &copy);
+   image_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED);
+   const VkClearColorValue color{{0.2f, 0.4f, 0.6f, 1.0f}};
+   vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+   image_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                 VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_EXTERNAL);
+   VkBufferMemoryBarrier visibility{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, destination, 0, size};
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                        0, 0, nullptr, 1, &visibility, 0, nullptr);
+   VK_OK(vkEndCommandBuffer(cb));
+   VkQueue queue;
+   vkGetDeviceQueue(device, family, 0, &queue);
+   VkFence done;
+   VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   VK_OK(vkCreateFence(device, &fence_info, nullptr, &done));
+   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+   VK_OK(vkQueueSubmit(queue, 1, &submit, done));
+   VK_OK(vkWaitForFences(device, 1, &done, VK_TRUE, 10000000000ULL));
+   VK_OK(vkMapMemory(device, vk_readback, 0, size, 0, &mapped));
+   words = static_cast<uint32_t *>(mapped);
+   for (uint32_t i = 0; i < width * height; ++i) {
+      if (words[i] != pattern(i)) {
+         std::fprintf(stderr, "D3D12 to Vulkan mismatch at (%u,%u): %08x expected %08x\n",
+                      i % width, i / width, words[i], pattern(i));
+         return 1;
+      }
+   }
+   vkUnmapMemory(device, vk_readback);
+   std::printf("D3D12 to Vulkan direct PASS: %ux%u, %u pixels, image pitch=%llu\n",
+               width, height, width * height, static_cast<unsigned long long>(layout.rowPitch));
+
+   REQUIRE(SUCCEEDED(allocator->Reset()));
+   REQUIRE(SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+   buffer_location.pResource = readback.Get();
+   transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+   list->CopyTextureRegion(&buffer_location, 0, 0, 0, &texture_location, nullptr);
+   transition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+   if (int result = submit_d3d(2))
+      return result;
+   REQUIRE(SUCCEEDED(readback->Map(0, &data_range, &mapped)));
+   words = static_cast<uint32_t *>(mapped);
+   for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+         const uint32_t actual = words[y * (row_pitch / 4) + x];
+         if (actual != 0xff996633u) {
+            std::fprintf(stderr, "Vulkan to D3D12 mismatch at (%u,%u): %08x expected ff996633\n",
+                         x, y, actual);
+            return 1;
+         }
+      }
+   }
+   readback->Unmap(0, &no_reads);
+   std::printf("Vulkan to D3D12 direct PASS: %ux%u, %u pixels, D3D12 readback pitch=%u\n",
+               width, height, width * height, row_pitch);
+
+   vkDestroyFence(device, done, nullptr);
+   vkDestroyCommandPool(device, pool, nullptr);
+   vkDestroyBuffer(device, destination, nullptr);
+   vkFreeMemory(device, vk_readback, nullptr);
+   vkDestroyImage(device, image, nullptr);
+   vkFreeMemory(device, imported, nullptr);
+   return 0;
 }
 
 static int run_consumer(VkDevice device, uint32_t family, VkSemaphore semaphore,
@@ -129,17 +406,20 @@ int wmain(int argc, wchar_t **argv)
    const bool child = argc == 5 && !std::wcscmp(argv[1], L"--child");
    const bool cross_process = (argc == 2 || argc == 3) &&
                               !std::wcscmp(argv[1], L"--cross-process");
-   bool padded = false, texture = false;
+   bool padded = false, texture = false, direct_texture = false;
    for (int i = 1; i < argc && !child && !cross_process; ++i) {
       if (!std::wcscmp(argv[i], L"--padded"))
          padded = true;
       else if (!std::wcscmp(argv[i], L"--texture"))
          texture = true;
+      else if (!std::wcscmp(argv[i], L"--direct-texture"))
+         direct_texture = true;
       else {
          std::fprintf(stderr, "Unknown argument: %ls\n", argv[i]);
          return 1;
       }
    }
+   REQUIRE(!(texture && direct_texture));
    const bool roundtrip = !child && !cross_process && (texture || !padded);
    const uint32_t roundtrip_value = texture ? 0xff996633u : 0xa690bfc3u;
    const uint32_t width = padded ? 130 : 1920;
@@ -182,6 +462,22 @@ int wmain(int argc, wchar_t **argv)
    VkImageFormatProperties2 image_caps{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &external_image_caps};
    REQUIRE(vkGetPhysicalDeviceImageFormatProperties2(physical, &image_info, &image_caps) ==
            VK_ERROR_FORMAT_NOT_SUPPORTED);
+   if (direct_texture) {
+      image_info.tiling = VK_IMAGE_TILING_LINEAR;
+      image_info.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      for (VkFormat format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+                              VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}) {
+         image_info.format = format;
+         VK_OK(vkGetPhysicalDeviceImageFormatProperties2(physical, &image_info, &image_caps));
+         REQUIRE(external_image_caps.externalMemoryProperties.externalMemoryFeatures ==
+                 (VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT));
+         REQUIRE(external_image_caps.externalMemoryProperties.compatibleHandleTypes == handle_type);
+         REQUIRE(external_image_caps.externalMemoryProperties.exportFromImportedHandleTypes == 0);
+         REQUIRE(image_caps.imageFormatProperties.maxMipLevels == 1 &&
+                 image_caps.imageFormatProperties.maxArrayLayers == 1 &&
+                 image_caps.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+      }
+   }
 
    vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
    std::vector<VkQueueFamilyProperties> families(count);
@@ -241,6 +537,12 @@ int wmain(int argc, wchar_t **argv)
       REQUIRE(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
       REQUIRE(SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))));
       REQUIRE(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d3d))));
+      if (direct_texture) {
+         const int result = run_direct_texture(d3d.Get(), physical, device, family, properties, width, height);
+         vkDestroyDevice(device, nullptr);
+         vkDestroyInstance(instance, nullptr);
+         return result;
+      }
 
       D3D12_RESOURCE_DESC texture_desc{};
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};

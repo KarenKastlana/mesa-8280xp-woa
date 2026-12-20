@@ -60,21 +60,29 @@ outside the current implementation. The switch has no effect on GSL.
 `scripts/wddm_external_semaphore_test.cpp` exercises export, import, queue
 signaling, timeouts, and re-export between two devices on the same adapter.
 
-Set `TU_WDDM_EXTERNAL_MEMORY=1` in a test process to enable experimental
-`VK_KHR_external_memory_win32` imports. The driver reports
-`D3D12_RESOURCE` for dedicated transfer buffers backed by an unnamed shared
-D3D12 committed buffer on the same adapter. Import the handle with
-`VkImportMemoryWin32HandleInfoKHR` and select a memory type returned by
-`vkGetMemoryWin32HandlePropertiesKHR`. External images, Vulkan handle export,
-named handles, and CPU mapping of imported memory are outside this path.
-`scripts/wddm_external_memory_test.cpp` checks both directions of GPU data
-transfer with host waits at the API handoffs. This switch is independent of
-the external semaphore switch and has no effect on GSL.
+Set `TU_WDDM_EXTERNAL_MEMORY=1` in the test process to enable experimental
+`VK_KHR_external_memory_win32` imports. Turnip accepts unnamed
+`D3D12_RESOURCE` handles for dedicated transfer buffers and dedicated
+2D images on the same adapter. Import with `VkImportMemoryWin32HandleInfoKHR`
+and `VkMemoryDedicatedAllocateInfo`, using a memory type returned by
+`vkGetMemoryWin32HandlePropertiesKHR`.
 
-Run that test with `--texture` to copy between a D3D12 RGBA8 texture and a
-Vulkan optimal-tiling image through the imported linear buffer. Add `--padded`
-to check a 130×89 image whose copy rows have padding. The test checks both
-directions and verifies that the driver rejects a direct texture handle.
+On SC8280XP with QCT 4.49, direct image imports require a committed
+`ROW_MAJOR` texture on a shared cross-adapter heap. The matching Vulkan
+image uses linear tiling, one mip level, one array layer, one sample, and
+RGBA8 or BGRA8 in UNORM or sRGB. Texels start at allocation offset zero
+and the row pitch is `align(width * 4, 128)`. The D3D12 copy-buffer
+footprint has its own 256-byte row alignment.
+
+Run `scripts/wddm_external_memory_test.cpp` with `--direct-texture` for
+1920×1080 or `--direct-texture --padded` for 130×89. Both modes verify every
+pixel in both directions through the shared image with a fence wait at
+each API handoff. They also check that `UNKNOWN` layout, mismatched extents
+or formats, and optimal Vulkan tiling are rejected.
+
+Run `--texture` or `--texture --padded` to exercise the existing path
+through a shared linear buffer and a Vulkan optimal-tiling image. The
+default mode exercises dedicated buffer sharing.
 
 Run the test with `--cross-process` and enable both experimental switches to
 check shared storage and a timeline GPU wait across two processes. An

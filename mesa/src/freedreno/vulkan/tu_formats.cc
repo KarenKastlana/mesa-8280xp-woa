@@ -757,6 +757,17 @@ tu_get_external_image_format_properties(
    assert(handleType !=
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
    switch (handleType) {
+#ifdef TU_HAS_WDDM
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT:
+      if (!tu_wddm_external_image_supported(physical_device, pImageFormatInfo->format,
+                                            pImageFormatInfo->type, pImageFormatInfo->tiling,
+                                            pImageFormatInfo->flags, pImageFormatInfo->usage))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
+              VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+      compat_flags = handleType;
+      break;
+#endif
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
       switch (pImageFormatInfo->type) {
@@ -901,6 +912,15 @@ tu_GetPhysicalDeviceImageFormatProperties2(
             external_props);
          if (result != VK_SUCCESS)
             goto fail;
+
+#ifdef TU_HAS_WDDM
+         if (external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) {
+            VkImageFormatProperties *props = &base_props->imageFormatProperties;
+            props->maxMipLevels = 1;
+            props->maxArrayLayers = 1;
+            props->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+         }
+#endif
       }
    }
 
