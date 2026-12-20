@@ -233,7 +233,7 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
       static int force_t128 = -1;
       if (force_t128 < 0) {
          const char *e = getenv("TU_FORCE_THREAD128");
-         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
       }
       if (!v->ir || force_t128 == 1 || uses_significant_16bit_alu(v)) {
          /* Check that doubling the threadsize wouldn't exceed the regfile size */

@@ -1,6 +1,6 @@
 # Mesa Turnip for Snapdragon 8cx Gen 3
 
-[Download the Windows on Arm release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
+[Download the Windows on Arm release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
 
 **If a game asks for Vulkan 1.3 or an emulator shows broken graphics, try Turnip.** This project brings Mesa’s Vulkan driver to Windows 11 on Arm laptops with the Snapdragon 8cx Gen 3 (SC8280XP) and Adreno 690.
 
@@ -20,9 +20,11 @@ On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the o
 
 **Example · Eden emulator** — In an earlier ARM64 test of *Super Mario Odyssey* 1.3.0, the game reached **60 FPS** with correct colors and no visible screen corruption. Two experimental settings had caused startup crashes and swapped red and blue. We left both off by default. For Eden, choose **Vulkan** and use the **standard** launcher, not Turbo.
 
+The December 20 release uses GSL and fixes intermittent checkerboard artifacts observed in MuMu on Adreno 690. The fix is on by default, with no extra Turnip tuning variables.
+
 ## Try it with one application
 
-1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261216.zip` from the [release assets](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) and extract the entire archive.
+1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261220.zip` from the [release assets](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) and extract the entire archive.
 2. Close the application. Drag its executable onto `turnip\vulkan\run-with-turnip.cmd`.
 3. Check the Vulkan device name in the application. On the test machine, it reads **Turnip Adreno (TM) 690** with **Vulkan 1.3.363**.
 
@@ -49,13 +51,13 @@ Run `Install-Turnip.bat` and approve the administrator prompt. The installer cop
 
 ## What we verified
 
-On a HUAWEI MateBook E Go with the 8cx Gen 3, ARM64, ARM64EC and x64 clients each completed Vulkan compute and rendering workloads using the driver extracted from the December 16 release.
+On a HUAWEI MateBook E Go with the 8cx Gen 3, ARM64, ARM64EC and x64 clients each completed Vulkan compute and rendering workloads using the December 20 GSL build. The same DLL scored **1,002 points** in 3DMark Steel Nomad Light Vulkan in one local run.
 
 A separate local suite build scored **1,082 points (8.02 FPS)** in 3DMark Steel Nomad Light Vulkan on the same machine. The two binaries differ. The [validation record](docs/EVIDENCE_INDEX.md) identifies the build used for each result.
 
 ## Source and credits
 
-Start with the Mesa 26.3.1 release tarball. The [unified patch](patches/mesa-26.3.1-8280xp-woa.patch) and the [source overlay](mesa/) carry the same 57 file changes. Apply either one, then follow the [build guide](docs/BUILD.md).
+Start with the Mesa 26.3.1 release tarball. The [unified patch](patches/mesa-26.3.1-8280xp-woa.patch) and the [source overlay](mesa/) carry the same source changes. Apply either one, then follow the [build guide](docs/BUILD.md).
 
 **KarenKastlana** is the project author. **Gemini** is a co-author. **GPT (OpenAI Codex)** contributed the ARM64EC entrypoint repair, build automation and Vulkan validation.
 

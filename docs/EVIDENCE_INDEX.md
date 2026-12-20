@@ -10,6 +10,10 @@ The README shows the Vulkan API versions reported by the Qualcomm driver (1.1), 
 
 Earlier project testing recorded OpenGL 4.6 with Zink and successful GLview 7.4 checks through OpenGL 4.5. In Eden ARM64, *Super Mario Odyssey* 1.3.0 reached 60 FPS in standard mode. The project tracked startup crashes to `TU_EARLY_PREAMBLE_PS` and swapped colors to `TU_MUTABLE_UBWC`. Both settings are off by default. These observations predate the December 16 release and do not isolate the effect of the Vulkan API version.
 
+## GitHub release · 20261220
+
+The [December 20 package](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) uses GSL. The Turnip DLL SHA-256 is `91ff120673d63061e3478a25c786eda2492288ce7dcbb558f66a2d82baf6a1a9`. ARM64, ARM64EC and x64 clients completed Vulkan compute, triangle rendering and Win32 presentation on the 8cx Gen 3 test system. The owner reported normal rendering in MuMu and **1,002 points** in one Steel Nomad Light Vulkan run with the same DLL after clearing the extra graphics tuning variables. The ZIP reuses the previous installer and Zink binaries.
+
 ## GitHub release · 20261216
 
 The [release archive](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) was built from the Mesa 26.3.1 tarball with the repository patch and prepopulated Meson dependencies. The Turnip DLL was rebuilt. The installer and Zink binaries came from the previous package.

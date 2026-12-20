@@ -140,7 +140,7 @@ diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
 +      static int force_t128 = -1;
 +      if (force_t128 < 0) {
 +         const char *e = getenv("TU_FORCE_THREAD128");
-+         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++         force_t128 = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
 +      }
 +      if (!v->ir || force_t128 == 1 || uses_significant_16bit_alu(v)) {
           /* Check that doubling the threadsize wouldn't exceed the regfile size */
@@ -604,7 +604,46 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -727,7 +727,7 @@
+@@ -355,6 +355,18 @@
+ }
+ 
+ template <chip CHIP>
++static bool
++tu_a690_clean_color_cache(const struct tu_cmd_buffer *cmd_buffer)
++{
++   if (CHIP != A6XX || cmd_buffer->device->physical_device->dev_id.gpu_id != 690)
++      return false;
++
++   /* Keep the targeted per-draw color clean confirmed on A690. */
++   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
++   return enabled;
++}
++
++template <chip CHIP>
+ static void
+ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+                  struct tu_cs *cs,
+@@ -362,6 +374,9 @@
+ {
+    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
+    cache->flush_bits = 0;
++
++   if (tu_a690_clean_color_cache<CHIP>(cmd_buffer))
++      flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
+ 
+    if (TU_DEBUG(FLUSHALL))
+       flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
+@@ -629,7 +644,8 @@
+ tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
+ {
+    if (!cmd_buffer->state.renderpass_cache.flush_bits &&
+-       likely(!tu_env.debug))
++       likely(!tu_env.debug) &&
++       !tu_a690_clean_color_cache<CHIP>(cmd_buffer))
+       return;
+ 
+    struct tu_cs *cs = &cmd_buffer->draw_cs;
+@@ -727,7 +743,7 @@
           .color_offset = color_offset
        ));
     } else if (CHIP == A6XX) {
@@ -613,7 +652,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
           .gmem_fast_clear_disable =
              !dev->physical_device->info->props.has_gmem_fast_clear,
           .concurrent_resolve =
-@@ -738,7 +738,19 @@
+@@ -738,7 +754,24 @@
           .depth_offset = depth_offset,
           .color_cache_size = color_cache_size,
           .color_offset = color_offset
@@ -621,9 +660,14 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +      );
 +      static int ccu_mode = -1, ccu_gmem_mode = -1;
 +      if (ccu_mode < 0) {
-+         const char *e = getenv("TU_CCU_CONCURRENT");
-+         ccu_mode = (e && e[0]) ? atoi(e) : 2;
-+         const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
++         /* Upstream Turnip never enables concurrent resolve on A6XX: the
++          * 2-bit enum is not used by the Linux driver and mode 2/1 corrupts
++          * sysmem render targets on A690/GSL.  Keep upstream mode 0 by
++          * default; the legacy TU_CCU_CONCURRENT* names are deliberately
++          * ignored so a stale user environment cannot re-enable it. */
++         const char *e = getenv("TU_CCU_EXPERIMENTAL");
++         ccu_mode = (e && e[0]) ? atoi(e) : 0;
++         const char *eg = getenv("TU_CCU_EXPERIMENTAL_GMEM");
 +         ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
 +      }
 +      int m = gmem ? ccu_gmem_mode : ccu_mode;
@@ -634,7 +678,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  }
  
-@@ -1412,6 +1424,14 @@
+@@ -1412,6 +1445,14 @@
        return true;
     }
  
@@ -649,7 +693,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return vsc->binning_possible && vsc->binning_useful;
  }
  
-@@ -1486,6 +1506,31 @@
+@@ -1486,6 +1527,31 @@
        cmd->state.rp.force_render_mode_reason =
           "Too many tiles and HW binning is not possible";
        return true;
@@ -681,19 +725,19 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     tu_autotune::render_mode optimal_mode =
-@@ -2326,6 +2371,11 @@
+@@ -2326,6 +2392,11 @@
           tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
           tu_cond_exec_end(cs);
        }
 +      if (CHIP == A6XX && dev->physical_device->dev_id.gpu_id == 690 &&
-+          debug_get_bool_option("TU_A690_RB_8E09", true)) {
++          debug_get_bool_option("TU_A690_RB_8E09", false)) {
 +         tu_cs_emit_write_reg(cs, 0x8e09, 0x00000004u);
 +         tu_cs_emit_write_reg(cs, 0x0e11, 0x00000000u);
 +      }
     }
  
     if (CHIP == A7XX) {
-@@ -6598,6 +6648,7 @@
+@@ -6598,6 +6669,7 @@
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
           cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
@@ -701,7 +745,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
           switch (secondary->state.suspend_resume) {
           case SR_NONE:
-@@ -7179,6 +7230,7 @@
+@@ -7179,6 +7251,7 @@
     cmd->state.pass = pass;
     cmd->state.subpass = pass->subpasses;
     cmd->state.framebuffer = fb;
@@ -709,7 +753,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                        pRenderPassBegin->pNext);
     cmd->state.fdm_per_layer = pass->has_layered_fdm;
-@@ -7311,6 +7363,7 @@
+@@ -7311,6 +7384,7 @@
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
@@ -717,13 +761,31 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                        pRenderingInfo->pNext);
     cmd->state.fdm_per_layer =
-@@ -7639,6 +7692,22 @@
+@@ -7624,13 +7698,13 @@
+                     const struct tu_subpass *subpass,
+                     const struct tu_subpass *new_subpass)
+ {
++   /* LRZ state depends on tu_subpass::input_attachments_written */
++   cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
++
+    /* If custom resolve writes depth LRZ shouldn't be used for it. */
+    if (new_subpass->custom_resolve) {
+-      if (new_subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
++      if (new_subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
+          tu_lrz_disable_during_renderpass<CHIP>(cmd, "Custom resolve writes depth");
+-      } else {
+-         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+-      }
+       return;
+    }
+ 
+@@ -7639,6 +7713,22 @@
      * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
      * so if they become active again, we reuse its old state.
      */
 +   static int keep_lrz_subpass = -1;
 +   if (keep_lrz_subpass < 0)
-+      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", true) ? 1 : 0;
++      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", false) ? 1 : 0;
 +
 +   if (keep_lrz_subpass == 1 &&
 +       cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
@@ -740,7 +802,17 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
        tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
     }
-@@ -9842,7 +9911,15 @@
+@@ -8248,8 +8338,7 @@
+    uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
+    if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
+       return false;
+-   unsigned depth_idx =
+-      (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + 1;
++   unsigned depth_idx = (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + TU_DYN_INPUT_ATT_OFFSET;
+    return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
+ }
+ 
+@@ -9842,7 +9931,15 @@
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -748,7 +820,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   static int dedup_compute_marker = -1;
 +   if (dedup_compute_marker < 0) {
 +      const char *e = getenv("TU_DEDUP_COMPUTE_MARKER");
-+      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
 +   }
 +   if (!dedup_compute_marker || !cmd->state.in_compute_mode) {
 +      tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
@@ -757,14 +829,14 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint16_t *local_size = shader->variant->local_size;
     const uint32_t *num_groups = info->blocks;
-@@ -9961,8 +10038,19 @@
+@@ -9961,8 +10058,19 @@
                                                        .localsizez = last_local_size[2] - 1));
        }
     } else {
 +      static int cs_dim_auto = -1;
 +      if (cs_dim_auto < 0) {
 +         const char *e = getenv("TU_CS_DIM_AUTO");
-+         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
++         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
 +      }
 +      uint32_t kdim = 3;
 +      if (cs_dim_auto) {
@@ -848,6 +920,152 @@ diff --git a/src/freedreno/vulkan/tu_cs_breadcrumbs.cc b/src/freedreno/vulkan/tu
        cs->breadcrumb_emit_after = cnt;
  }
 +#endif
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -39,6 +39,45 @@
+ pool_base(struct tu_descriptor_pool *pool)
+ {
+    return pool->host_bo ?: static_cast<uint8_t *>(pool->bo->map);
++}
++
++/* util_vma_heap uses 0 for a failed allocation, so heap offsets start at
++ * TU_POOL_HEAP_START instead of 0. TU_POOL_HEAP_START is intentionally huge
++ * to quickly detect any leaks of it, and it is a multiple of
++ * TU_DESCRIPTOR_SET_ALIGNMENT, so an aligned heap offset is an aligned BO
++ * offset.
++ */
++#define TU_POOL_HEAP_START 0xc0ffee0000000000ull
++
++static void
++tu_descriptor_pool_heap_init(struct tu_descriptor_pool *pool, uint64_t size)
++{
++   util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_START, size);
++   pool->bo_heap.alloc_high = false;
++}
++
++static VkResult
++tu_descriptor_pool_heap_alloc(struct tu_descriptor_pool *pool, uint32_t size,
++                              uint32_t *offset)
++{
++   uint64_t addr = util_vma_heap_alloc(&pool->bo_heap, size,
++                                      TU_DESCRIPTOR_SET_ALIGNMENT);
++   if (!addr) {
++      return pool->bo_heap.free_size >= size ?
++         VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY;
++   }
++
++   assert(addr >= TU_POOL_HEAP_START &&
++          addr + size <= TU_POOL_HEAP_START + pool->size);
++   *offset = addr - TU_POOL_HEAP_START;
++   return VK_SUCCESS;
++}
++
++static void
++tu_descriptor_pool_heap_free(struct tu_descriptor_pool *pool,
++                             uint32_t offset, uint32_t size)
++{
++   util_vma_heap_free(&pool->bo_heap, TU_POOL_HEAP_START + offset, size);
+ }
+ 
+ static uint32_t
+@@ -669,19 +708,13 @@
+       uint64_t current_offset = pool->current_offset;
+ 
+       if (!pool->host_memory_base) {
+-         uint64_t pool_vma_offset =
+-            util_vma_heap_alloc(&pool->bo_heap, set->size, 1);
+-         if (!pool_vma_offset) {
++         VkResult result = tu_descriptor_pool_heap_alloc(pool, set->size,
++                                                         &set->offset);
++         if (result != VK_SUCCESS) {
+             vk_object_free(&device->vk, NULL, set);
+-            if (pool->bo_heap.free_size >= set->size)
+-               return VK_ERROR_FRAGMENTED_POOL;
+-            else
+-               return VK_ERROR_OUT_OF_POOL_MEMORY;
++            return result;
+          }
+ 
+-         assert(pool_vma_offset >= TU_POOL_HEAP_OFFSET &&
+-                pool_vma_offset <= pool->size + TU_POOL_HEAP_OFFSET);
+-         set->offset = pool_vma_offset - TU_POOL_HEAP_OFFSET;
+          current_offset = set->offset;
+       } else {
+          if (current_offset + set->size > pool->size)
+@@ -690,6 +723,7 @@
+          pool->current_offset += set->size;
+       }
+ 
++      assert(current_offset % TU_DESCRIPTOR_SET_ALIGNMENT == 0);
+       set->mapped_ptr = reinterpret_cast<uint32_t*>(pool_base(pool) + current_offset);
+       set->va = pool->host_bo ? 0 : pool->bo->iova + current_offset;
+    }
+@@ -729,11 +763,8 @@
+ {
+    assert(!pool->host_memory_base);
+ 
+-   if (set->size) {
+-      util_vma_heap_free(&pool->bo_heap,
+-                         static_cast<uint64_t>(set->offset) + TU_POOL_HEAP_OFFSET,
+-                         set->size);
+-   }
++   if (set->size)
++      tu_descriptor_pool_heap_free(pool, set->offset, set->size);
+ 
+    pool->entry_count--;
+    vk_object_free(&device->vk, NULL, set);
+@@ -820,11 +851,8 @@
+       pool->host_memory_ptr = pool->host_memory_base;
+       pool->host_memory_end = reinterpret_cast<uint8_t*>(pool) + size;
+    } else {
+-      if (bo_size) {
+-         util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                            bo_size + TU_POOL_HEAP_OFFSET);
+-         pool->bo_heap.alloc_high = false;
+-      }
++      if (bo_size)
++         tu_descriptor_pool_heap_init(pool, bo_size);
+    }
+ 
+    if (bo_size) {
+@@ -918,8 +946,7 @@
+ 
+    if (!pool->host_memory_base && pool->size) {
+       util_vma_heap_finish(&pool->bo_heap);
+-      util_vma_heap_init(&pool->bo_heap, TU_POOL_HEAP_OFFSET,
+-                         pool->size + TU_POOL_HEAP_OFFSET);
++      tu_descriptor_pool_heap_init(pool, pool->size);
+    }
+ 
+    pool->entry_count = 0;
+@@ -1706,7 +1733,7 @@
+       uint32_t dst_offset, dst_stride;
+       struct tu_descriptor_update_template_sampler *immutable_samplers = NULL;
+ 
+-      /* dst_offset is an offset into dynamic_descriptors when the descriptor 
++      /* dst_offset is an offset into dynamic_descriptors when the descriptor
+        * is dynamic, and an offset into mapped_ptr otherwise.
+        */
+       switch (entry->descriptorType) {
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_descriptor_set.h
+--- a/src/freedreno/vulkan/tu_descriptor_set.h
++++ b/src/freedreno/vulkan/tu_descriptor_set.h
+@@ -28,11 +28,10 @@
+  */
+ #define MAX_SET_SIZE ((1 << 28) * 4)
+ 
+-/* The vma heap reserves 0 to mean NULL; we have to offset by some amount to
+- * ensure we can allocate the entire BO without hitting zero. The actual
+- * amount doesn't matter.
++/* The bindless base address of a descriptor set must be 64-byte aligned.
++ * Otherwise the hardware reads descriptors from the wrong place.
+  */
+-#define TU_POOL_HEAP_OFFSET 32
++#define TU_DESCRIPTOR_SET_ALIGNMENT (4 * FDL6_TEX_CONST_DWORDS)
+ 
+ struct tu_descriptor_set_binding_layout
+ {
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
@@ -861,8 +1079,8 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 +      const char *t128 = getenv("TU_FORCE_THREAD128");
 +      const char *csdim = getenv("TU_CS_DIM_AUTO");
 +      bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
-+      bool t128_on = !t128 || !t128[0] || atoi(t128) != 0;
-+      bool csdim_on = !csdim || !csdim[0] || atoi(csdim) != 0;
++      bool t128_on = t128 && t128[0] && atoi(t128) != 0;
++      bool csdim_on = csdim && csdim[0] && atoi(csdim) != 0;
 +      uint32_t tune_bits =
 +         (device->dev_info.props.has_early_preamble ? 1u : 0u) |
 +         (ep_ps_on ? 2u : 0u) |
@@ -934,12 +1152,23 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     p->subgroupSize = tu_subgroup_size(pdevice);
     p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+@@ -1312,8 +1338,8 @@
+       pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
+    props->strictLines = !pdevice->info->props.is_a702;
+    props->standardSampleLocations = true;
+-   props->optimalBufferCopyOffsetAlignment = 128;
+-   props->optimalBufferCopyRowPitchAlignment = 128;
++   props->optimalBufferCopyOffsetAlignment = 64;
++   props->optimalBufferCopyRowPitchAlignment = 64;
+    props->nonCoherentAtomSize = 64;
+ 
+    props->apiVersion =
 @@ -1744,6 +1770,48 @@
     case 7:
     case 8: {
        device->dev_info = info;
 +      if (device->dev_id.gpu_id == 690) {
-+         if (debug_get_bool_option("TU_A690_NATIVE_REGS", true)) {
++         if (debug_get_bool_option("TU_A690_NATIVE_REGS", false)) {
 +            for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
 +               if (!device->dev_info.magic_raw[i].reg)
 +                  break;
@@ -975,9 +1204,9 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 +         if (debug_get_bool_option("TU_EARLY_PREAMBLE", false) ||
 +             debug_get_bool_option("TU_EARLY_PREAMBLE_PS", false))
 +            device->dev_info.props.has_early_preamble = true;
-+         if (debug_get_bool_option("TU_DS_UBWC", true))
++         if (debug_get_bool_option("TU_DS_UBWC", false))
 +            device->dev_info.props.broken_ds_ubwc_quirk = false;
-+         if (debug_get_bool_option("TU_FIBERS_4X", true))
++         if (debug_get_bool_option("TU_FIBERS_4X", false))
 +            device->dev_info.fibers_per_sp = 128 * 4 * 16;
 +      }
        device->info = &device->dev_info;
@@ -1010,7 +1239,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
      * get real data for GMEM without having to loop frames too many times.
      */
 -   if (TU_DEBUG(GMEM_WARMUP)) {
-+   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", true)) {
++   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", false)) {
        device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
        device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
     } else {
@@ -1253,7 +1482,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_gsl.cc b/src/freedreno/vulkan/tu_knl_gs
 new file mode 100644
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_gsl.cc
-@@ -0,0 +1,1775 @@
+@@ -0,0 +1,1778 @@
 +/*
 + * Windows WDDM libgsluser.dll (Qualcomm GSL) backend for Mesa Turnip (Adreno 6xx)
 + * SPDX-License-Identifier: MIT
@@ -2786,8 +3015,11 @@ new file mode 100644
 +      }
 +
 +      if (ring->offset + total_size > ring->size) {
-+         if (ring->wrap_ts)
-+            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->wrap_ts, UINT64_MAX);
++         /* Wait for the newest submission of the previous ring cycle, not the
++          * first one: the first timestamp only proves the oldest IB finished,
++          * while this write overwrites the whole ring from offset 0. */
++         if (ring->last_ts)
++            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->last_ts, UINT64_MAX);
 +         ring->wrap_ts = ring->last_ts;
 +         ring->offset = 0;
 +      }
@@ -3032,23 +3264,43 @@ new file mode 100644
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
-@@ -1520,8 +1520,14 @@
+@@ -1208,7 +1208,7 @@
+    if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
+       return false;
+ 
+-   unsigned stencil_idx = stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + 1;
++   unsigned stencil_idx = stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + TU_DYN_INPUT_ATT_OFFSET;
+    return fs->fs.dynamic_input_attachments_used & (1u << stencil_idx);
+ }
+ 
+@@ -1520,9 +1520,25 @@
      * enable LRZ write.  But this would cause early-z/lrz to discard
      * fragments from draw A which should be visible due to draw B.
      */
 +   static int force_no_cons_lrz = -1;
 +   if (force_no_cons_lrz < 0)
-+      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", true) ? 1 : 0;
++      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", false) ? 1 : 0;
 +   bool no_cons_lrz = cmd->device->instance->drirc.misc.disable_conservative_lrz ||
 +                      force_no_cons_lrz == 1;
 +
     if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
--       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
 +       z_write_enable && !no_cons_lrz) {
-       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
++      tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
++   }
++
++   /* Reading input attachments is the same case as blending: the draw reads
++    * results of earlier draws, which may be culled by LRZ writes of later
++    * draws (including the next draws with the same state). It's only a
++    * problem if they were written by draws in the render pass.
++    */
++   if (fs->fs.reads_input_attachments && cmd->state.subpass->input_attachments_written &&
+        z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+-      tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
++      tu_lrz_disable_write_for_rp(cmd, "Depth write + input attachment read");
     }
  
-@@ -1530,7 +1536,7 @@
+    /* This is a special case because we want to avoid disabling LRZ when a
+@@ -1530,7 +1546,7 @@
      * of them, but also has color attachments.
      */
     if (blend_status == TU_LRZ_BLEND_ALL_COLOR_WRITES_SKIPPED &&
@@ -3057,9 +3309,195 @@ diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
        if (cmd->state.lrz.color_written_with_z_test) {
           tu_lrz_disable_write_for_rp(cmd, "Depth write + no color writes");
        }
+diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -509,6 +509,42 @@
+    STACK_ARRAY_FINISH(written);
+ }
+ 
++/* LRZ writes of later draws may cull fragments of earlier draws, whose
++ * results could be read via input attachments. Mark subpasses reading input
++ * attachments that may have been written as a color or depth/stencil
++ * attachment in this or an earlier subpass.
++ */
++static void
++tu_render_pass_mark_input_attachments_written(struct tu_render_pass *pass)
++{
++   if (pass->attachment_count == 0)
++      return;
++
++   STACK_ARRAY(bool, written, pass->attachment_count);
++   memset(written, 0, pass->attachment_count);
++
++   for (unsigned i = 0; i < pass->subpass_count; i++) {
++      struct tu_subpass *subpass = &pass->subpasses[i];
++
++      for (unsigned j = 0; j < subpass->color_count; j++) {
++         uint32_t a = subpass->color_attachments[j].attachment;
++         if (a != VK_ATTACHMENT_UNUSED)
++            written[a] = true;
++      }
++
++      if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
++         written[subpass->depth_stencil_attachment.attachment] = true;
++
++      for (unsigned j = 0; j < subpass->input_count; j++) {
++         uint32_t a = subpass->input_attachments[j].attachment;
++         if (a != VK_ATTACHMENT_UNUSED && written[a])
++            subpass->input_attachments_written = true;
++      }
++   }
++
++   STACK_ARRAY_FINISH(written);
++}
++
+ static void
+ tu_render_pass_check_feedback_loop(struct tu_render_pass *pass)
+ {
+@@ -629,13 +665,13 @@
+       for (int j = 0; j < subpass->unresolve_count; j++) {
+          if (subpass->unresolve_attachments[j].attachment !=
+              VK_ATTACHMENT_UNUSED) {
+-            struct tu_render_pass_attachment *src_att = 
++            struct tu_render_pass_attachment *src_att =
+                &pass->attachments[subpass->unresolve_attachments[j].attachment];
+             uint32_t dst_att_idx =
+                   j >= subpass->color_count ?
+                   subpass->depth_stencil_attachment.attachment :
+                   subpass->color_attachments[j].attachment;
+-            struct tu_render_pass_attachment *dst_att = 
++            struct tu_render_pass_attachment *dst_att =
+                &pass->attachments[dst_att_idx];
+             if (i == src_att->first_subpass_idx &&
+                 !src_att->load && !src_att->load_stencil) {
+@@ -660,7 +696,7 @@
+       for (int j = 0; j < subpass->resolve_count; j++) {
+          if (subpass->resolve_attachments[j].attachment !=
+              VK_ATTACHMENT_UNUSED) {
+-            struct tu_render_pass_attachment *att = 
++            struct tu_render_pass_attachment *att =
+                &pass->attachments[subpass->resolve_attachments[j].attachment];
+             if (
+                  /* Check that the resolve source is a fake MSRTSS attachment.
+@@ -1373,6 +1409,7 @@
+    }
+ 
+    tu_render_pass_patch_input_gmem(pass);
++   tu_render_pass_mark_input_attachments_written(pass);
+ 
+    tu_render_pass_check_feedback_loop(pass);
+ 
+@@ -1468,6 +1505,7 @@
+       resolve_subpass->color_attachments =
+          cmd_buffer->dynamic_custom_resolve_attachments;
+       resolve_subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
++      resolve_subpass->input_attachments_written = true;
+       resolve_subpass->multiview_mask = info->viewMask;
+       resolve_subpass->legacy_dithering_enabled = info->flags &
+          VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
+@@ -1498,6 +1536,8 @@
+    subpass->input_count = info->colorAttachmentCount + 1;
+    subpass->color_attachments = cmd_buffer->dynamic_color_attachments;
+    subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
++   /* Input attachments are always attachments of the current rendering. */
++   subpass->input_attachments_written = true;
+    subpass->unresolve_attachments = cmd_buffer->dynamic_unresolve_attachments;
+    subpass->multiview_mask = info->viewMask;
+    subpass->legacy_dithering_enabled = info->flags &
+@@ -1522,7 +1562,7 @@
+ 
+       if (att_info->imageView == VK_NULL_HANDLE) {
+          subpass->color_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
+-         subpass->input_attachments[i + 1].attachment = VK_ATTACHMENT_UNUSED;
++         subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].attachment = VK_ATTACHMENT_UNUSED;
+          if (subpass->resolve_attachments)
+             subpass->resolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
+          if (pass->subpass_count > 1) {
+@@ -1566,13 +1606,12 @@
+          attachment_set_ops(device, att, att_info->loadOp,
+                             VK_ATTACHMENT_LOAD_OP_NONE, att_info->storeOp,
+                             VK_ATTACHMENT_STORE_OP_NONE);
+-         subpass->input_attachments[i + 1].patch_input_gmem = true;
++         subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].patch_input_gmem = true;
+          subpass->unresolve_attachments[i].attachment = VK_ATTACHMENT_UNUSED;
+          subpass->samples = static_cast<VkSampleCountFlagBits>(view->image->layout->nr_samples);
+       }
+       subpass->color_attachments[i].attachment = att_idx;
+-      subpass->input_attachments[i + 1].attachment = att_idx;
+-
++      subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].attachment = att_idx;
+ 
+       if (vk_format_is_srgb(view->vk.format))
+          subpass->srgb_cntl |= 1 << i;
+@@ -1849,6 +1888,7 @@
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                VK_ATTACHMENT_STORE_OP_DONT_CARE);
+             subpass->color_attachments[i].attachment = att_idx;
++            subpass->input_attachments[i + TU_DYN_INPUT_ATT_OFFSET].attachment = att_idx;
+             att->will_be_resolved =
+                att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+          }
+@@ -1885,6 +1925,7 @@
+                att->resolve_views = 0;
+                att->user_att = subpass->depth_stencil_attachment.attachment;
+                subpass->depth_stencil_attachment.attachment = att_idx;
++               subpass->input_attachments[0].attachment = att_idx;
+                att->will_be_resolved =
+                   (info->pDepthAttachment &&
+                    info->pDepthAttachment->imageView &&
+@@ -1929,6 +1970,7 @@
+    subpass->feedback_invalidate = false;
+    subpass->feedback_loop_ds = subpass->feedback_loop_color = false;
+    subpass->input_count = 0;
++   subpass->input_attachments_written = true;
+    subpass->samples = static_cast<VkSampleCountFlagBits>(0);
+    subpass->srgb_cntl = 0;
+    subpass->raster_order_attachment_access = false;
+@@ -1940,7 +1982,7 @@
+    unsigned a = 0;
+    for (unsigned i = 0; i < info->colorAttachmentCount; i++) {
+       struct tu_render_pass_attachment *att = &pass->attachments[a];
+-      VkFormat format = 
++      VkFormat format =
+          custom_resolve ? crc_info->pColorAttachmentFormats[i] :
+          info->pColorAttachmentFormats[i];
+ 
+diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -62,6 +62,11 @@
+ 
+    /* True if we must invalidate UCHE thanks to a feedback loop. */
+    bool feedback_invalidate;
++
++   /* True if some input attachment may have been written as a color or
++    * depth/stencil attachment in this or an earlier subpass.
++    */
++   bool input_attachments_written;
+ 
+    /* In other words - framebuffer fetch support */
+    bool raster_order_attachment_access;
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1842,14 +1842,14 @@
+          if (ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX)
+             attachments_referenced |= 1;
+          else
+-            attachments_referenced |= 1u << (ial->depth_att + 1);
++            attachments_referenced |= 1u << (ial->depth_att + TU_DYN_INPUT_ATT_OFFSET);
+       }
+ 
+       if (ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED) {
+          if (ial->stencil_att == MESA_VK_ATTACHMENT_NO_INDEX)
+             attachments_referenced |= 1;
+          else
+-            attachments_referenced |= 1u << (ial->stencil_att + 1);
++            attachments_referenced |= 1u << (ial->stencil_att + TU_DYN_INPUT_ATT_OFFSET);
+       }
+ 
+       keys[MESA_SHADER_FRAGMENT].read_only_input_attachments =
 @@ -2343,7 +2343,7 @@
           }
  
@@ -3069,6 +3507,33 @@ diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipel
                 dynamic_descriptor_sizes[i] =
                    shaders[stage]->dynamic_descriptor_sizes[i];
              }
+diff --git a/src/freedreno/vulkan/tu_query_pool.cc b/src/freedreno/vulkan/tu_query_pool.cc
+--- a/src/freedreno/vulkan/tu_query_pool.cc
++++ b/src/freedreno/vulkan/tu_query_pool.cc
+@@ -858,9 +858,6 @@
+                              VkDeviceSize stride,
+                              VkQueryResultFlags flags)
+ {
+-   /* Flush cache for the buffer to copy to. */
+-   tu_emit_cache_flush<CHIP>(cmdbuf);
+-
+    /* From the Vulkan 1.1.130 spec:
+     *
+     *    vkCmdCopyQueryPoolResults is guaranteed to see the effect of previous
+@@ -870,7 +867,12 @@
+     * To ensure that previous writes to the available bit are coherent, first
+     * wait for all writes to complete.
+     */
+-   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   cmdbuf->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
++                                     /* For CP_COND_EXEC */
++                                     TU_CMD_FLAG_WAIT_FOR_ME;
++
++   /* Flush cache for the buffer to copy to. */
++   tu_emit_cache_flush<CHIP>(cmdbuf);
+ 
+    for (uint32_t i = 0; i < queryCount; i++) {
+       uint32_t query = firstQuery + i;
 diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
 --- a/src/freedreno/vulkan/tu_queue.cc
 +++ b/src/freedreno/vulkan/tu_queue.cc
@@ -3087,7 +3552,37 @@ diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
-@@ -2180,13 +2180,22 @@
+@@ -1058,9 +1058,9 @@
+                        bool dynamic_renderpass)
+ {
+    if (dynamic_renderpass &&
+-       ((tex->input_attachment_depth || tex->input_attachment_stencil) ?
+-        (read_only_input_attachments & 0x1) :
+-        (read_only_input_attachments & (1u << (tex->texture_index + 1)))))
++       ((tex->input_attachment_depth || tex->input_attachment_stencil)
++           ? (read_only_input_attachments & 0x1)
++           : (read_only_input_attachments & (1u << (tex->texture_index + TU_DYN_INPUT_ATT_OFFSET)))))
+       return false;
+ 
+    if (TU_DEBUG(DYNAMIC))
+@@ -1079,7 +1079,7 @@
+       assert(dynamic_renderpass);
+       idx = 1;
+    } else if (dynamic_renderpass) {
+-      idx = (tex->texture_index + 1) * 2;
++      idx = (tex->texture_index + TU_DYN_INPUT_ATT_OFFSET) * 2;
+       /* D24S8 workaround: stencil of D24S8 will be sampled as uint */
+       if (nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+          idx += 1;
+@@ -1117,6 +1117,7 @@
+    /* Record which input attachments are used for tracking feedback loops */
+    if (dynamic_renderpass)
+       shader->fs.dynamic_input_attachments_used |= (1u << (idx / 2));
++   shader->fs.reads_input_attachments = true;
+ 
+    BITSET_SET_RANGE_INSIDE_WORD(b->shader->info.textures_used, idx, (idx + offset_range * 2) - 2);
+ 
+@@ -2180,13 +2181,22 @@
  
     enum a6xx_threadsize thrsz =
        xs->info.double_threadsize ? THREAD128 : THREAD64;
@@ -3111,7 +3606,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        crb.add(A6XX_SP_VS_INSTR_SIZE(xs->instrlen));
        crb.add(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET(0));
        crb.add(A6XX_SP_VS_BASE(.qword = binary_iova));
-@@ -2205,7 +2214,7 @@
+@@ -2205,7 +2215,7 @@
        crb.add(A6XX_SP_HS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                  .fullregfootprint = xs->info.max_reg + 1,
                                  .branchstack = ir3_shader_branchstack_hw(xs),
@@ -3120,7 +3615,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        crb.add(A6XX_SP_HS_INSTR_SIZE(xs->instrlen));
        crb.add(A6XX_SP_HS_PROGRAM_COUNTER_OFFSET(0));
        crb.add(A6XX_SP_HS_BASE(.qword = binary_iova));
-@@ -2225,7 +2234,7 @@
+@@ -2225,7 +2235,7 @@
        crb.add(A6XX_SP_DS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                  .fullregfootprint = xs->info.max_reg + 1,
                                  .branchstack = ir3_shader_branchstack_hw(xs),
@@ -3129,7 +3624,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        crb.add(A6XX_SP_DS_INSTR_SIZE(xs->instrlen));
        crb.add(A6XX_SP_DS_PROGRAM_COUNTER_OFFSET(0));
        crb.add(A6XX_SP_DS_BASE(.qword = binary_iova));
-@@ -2244,7 +2253,7 @@
+@@ -2244,7 +2254,7 @@
        crb.add(A6XX_SP_GS_CNTL_0(.halfregfootprint = xs->info.max_half_reg + 1,
                                  .fullregfootprint = xs->info.max_reg + 1,
                                  .branchstack = ir3_shader_branchstack_hw(xs),
@@ -3138,7 +3633,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        crb.add(A6XX_SP_GS_INSTR_SIZE(xs->instrlen));
        crb.add(A6XX_SP_GS_PROGRAM_COUNTER_OFFSET(0));
        crb.add(A6XX_SP_GS_BASE(.qword = binary_iova));
-@@ -2269,7 +2278,7 @@
+@@ -2269,7 +2279,7 @@
               * https://gitlab.freedesktop.org/anholt/mesa/-/commits/tu-inout-reg
               */
              .inoutregoverlap = true, .pixlodenable = xs->need_pixlod,
@@ -3147,7 +3642,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
              .mergedregs = xs->mergedregs, ));
        if (CHIP >= A8XX) {
           crb.add(RB_PS_CNTL(CHIP,
-@@ -2301,7 +2310,7 @@
+@@ -2301,7 +2311,7 @@
                                  .branchstack = ir3_shader_branchstack_hw(xs),
                                  .threadsize = thrsz,
                                  .computerrmodeen = xs->cs.round_robin_mode,
@@ -3156,7 +3651,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
                                  .mergedregs = xs->mergedregs, ));
        crb.add(A6XX_SP_CS_INSTR_SIZE(xs->instrlen));
        crb.add(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET(0));
-@@ -3244,10 +3253,10 @@
+@@ -3244,10 +3254,10 @@
           size += vpc_size;
     }
  
@@ -3169,7 +3664,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     if (result != VK_SUCCESS)
        return result;
-@@ -3283,9 +3292,9 @@
+@@ -3283,9 +3293,9 @@
  
     result = tu_setup_pvtmem(dev, shader, &pvtmem_config, pvtmem_size, per_wave);
     if (result != VK_SUCCESS) {
@@ -3181,7 +3676,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        return result;
     }
  
-@@ -4140,10 +4149,10 @@
+@@ -4140,10 +4150,10 @@
     if (!shader)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
  
@@ -3194,7 +3689,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     if (result != VK_SUCCESS) {
        vk_free(&dev->vk.alloc, shader);
-@@ -4254,9 +4263,9 @@
+@@ -4254,9 +4264,9 @@
     tu_cs_finish(&shader->cs);
     TU_RMV(resource_destroy, dev, &shader->bo);
  
@@ -3206,6 +3701,17 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     if (shader->pvtmem_bo)
        tu_bo_finish(dev, shader->pvtmem_bo);
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -107,6 +107,7 @@
+          bool has_fdm;
+ 
+          uint16_t dynamic_input_attachments_used;
++         bool reads_input_attachments;
+ 
+          struct {
+             uint32_t status;
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
@@ -3217,7 +3723,7 @@ diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
 +   const char *debug_env = os_get_option("TU_DEBUG");
 +   tu_env.start_debug = tu_env.debug = parse_debug_string(debug_env, tu_debug_options);
 +#ifdef _WIN32
-+   if (!debug_env)
++   if (!debug_env || !debug_env[0])
 +      tu_env.start_debug = tu_env.debug = TU_DEBUG_SYSMEM;
 +#endif
  

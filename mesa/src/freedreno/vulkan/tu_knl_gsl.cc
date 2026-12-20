@@ -1530,8 +1530,11 @@ gsl_queue_submit(struct tu_queue *queue, void *_submit,
       }
 
       if (ring->offset + total_size > ring->size) {
-         if (ring->wrap_ts)
-            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->wrap_ts, UINT64_MAX);
+         /* Wait for the newest submission of the previous ring cycle, not the
+          * first one: the first timestamp only proves the oldest IB finished,
+          * while this write overwrites the whole ring from offset 0. */
+         if (ring->last_ts)
+            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->last_ts, UINT64_MAX);
          ring->wrap_ts = ring->last_ts;
          ring->offset = 0;
       }

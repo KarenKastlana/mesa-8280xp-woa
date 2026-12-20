@@ -1208,7 +1208,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
    if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
       return false;
 
-   unsigned stencil_idx = stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + 1;
+   unsigned stencil_idx = stencil_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : stencil_att + TU_DYN_INPUT_ATT_OFFSET;
    return fs->fs.dynamic_input_attachments_used & (1u << stencil_idx);
 }
 
@@ -1522,13 +1522,23 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     */
    static int force_no_cons_lrz = -1;
    if (force_no_cons_lrz < 0)
-      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", true) ? 1 : 0;
+      force_no_cons_lrz = debug_get_bool_option("TU_DISABLE_CONSERVATIVE_LRZ", false) ? 1 : 0;
    bool no_cons_lrz = cmd->device->instance->drirc.misc.disable_conservative_lrz ||
                       force_no_cons_lrz == 1;
 
    if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
        z_write_enable && !no_cons_lrz) {
       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
+   }
+
+   /* Reading input attachments is the same case as blending: the draw reads
+    * results of earlier draws, which may be culled by LRZ writes of later
+    * draws (including the next draws with the same state). It's only a
+    * problem if they were written by draws in the render pass.
+    */
+   if (fs->fs.reads_input_attachments && cmd->state.subpass->input_attachments_written &&
+       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+      tu_lrz_disable_write_for_rp(cmd, "Depth write + input attachment read");
    }
 
    /* This is a special case because we want to avoid disabling LRZ when a
