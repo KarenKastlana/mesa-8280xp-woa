@@ -100,6 +100,10 @@ struct tu_physical_device
    uint8_t cache_uuid[VK_UUID_SIZE];
    uint8_t device_luid[VK_LUID_SIZE];
    bool has_device_luid;
+#ifdef TU_HAS_WDDM
+   uint32_t wddm_adapter;
+   uint32_t wddm_external_memory_types;
+#endif
 
    struct wsi_device wsi_device;
 
@@ -195,7 +199,7 @@ struct tu_physical_device
 
    struct vk_sync_type syncobj_type;
    struct vk_sync_timeline_type timeline_type;
-   const struct vk_sync_type *sync_types[3];
+   const struct vk_sync_type *sync_types[4];
 
    uint32_t device_count;
 };
@@ -321,6 +325,9 @@ struct tu_device
    struct tu_physical_device *physical_device;
    uint32_t device_idx;
    int fd;
+#ifdef TU_HAS_WDDM
+   struct tu_wddm_device *wddm;
+#endif
 
    struct ir3_compiler *compiler;
 

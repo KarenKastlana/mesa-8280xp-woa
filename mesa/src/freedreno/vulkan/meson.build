@@ -136,6 +136,15 @@ if freedreno_kmds.contains('kgsl')
   libtu_files += files('tu_knl_kgsl.cc')
 endif
 
+if freedreno_kmds.contains('wddm')
+  if host_machine.system() != 'windows' or freedreno_kmds.length() != 1
+    error('Experimental SC8280XP WDDM requires Windows and a single KMD')
+  endif
+  tu_flags += '-DTU_HAS_WDDM'
+  libtu_files += files('tu_knl_wddm.cc')
+  tu_deps += [cc.find_library('gdi32'), cc.find_library('d3d12'), cc.find_library('dxgi')]
+endif
+
 if freedreno_kmds.contains('gsl')
   tu_flags += '-DTU_HAS_GSL'
   libtu_files += files('tu_knl_gsl.cc')

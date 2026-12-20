@@ -5,7 +5,8 @@ param(
     [string]$LlvmBin = "$env:ProgramFiles\LLVM\bin",
     [string]$PythonExe = "python.exe",
     [string]$ToolsPath = "",
-    [int]$Jobs = 6
+    [int]$Jobs = 6,
+    [ValidateSet('gsl', 'wddm')][string]$Backend = 'gsl'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,19 @@ $Arm64Dir   = Join-Path $BuildRoot "turnip-msvc-arm64"
 $Arm64EcDir = Join-Path $BuildRoot "turnip-msvc-arm64ec"
 $OutDir     = Join-Path $BuildRoot "turnip-arm64x"
 
-$MesonOpts = "-Dbuildtype=release -Dwrap_mode=nodownload -Dplatforms=windows -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=gsl -Dglx=disabled -Degl=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzlib=enabled -Dshader-cache=enabled -Dbuild-tests=false"
+$Backend = $Backend.ToLowerInvariant()
+$MesonOpts = "-Dbuildtype=release -Dwrap_mode=nodownload -Dplatforms=windows -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=$Backend -Dglx=disabled -Degl=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dzlib=enabled -Dshader-cache=enabled -Dbuild-tests=false"
+
+# A cached Meson configuration retains its original KMD across builds.
+foreach ($dir in @($Arm64Dir, $Arm64EcDir)) {
+    if (Test-Path -LiteralPath "$dir\build.ninja") {
+        $options = Get-Content -LiteralPath "$dir\meson-info\intro-buildoptions.json" -Raw | ConvertFrom-Json
+        $configured = ($options | Where-Object name -eq 'freedreno-kmds').value
+        if (($configured -join ',') -cne $Backend) {
+            throw "Cached KMD differs from $Backend. Use a separate BuildRoot."
+        }
+    }
+}
 
 function Run-VsCmd([string]$inner) {
     $full = "call `"$VsDevCmd`" arm64 && set `"PATH=$LlvmBin;$ToolsPath;%PATH%`" && $inner"

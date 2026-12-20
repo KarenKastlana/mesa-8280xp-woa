@@ -22,6 +22,12 @@ On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the o
 
 ## Try it with one application
 
+The driver defaults to `TU_CCU_CONCURRENT=1` for system-memory rendering
+on A6xx. This addresses intermittent checkerboard artifacts reported in
+MuMu. Loading screens may run slower than with the experimental mode 2.
+Leave `TU_CCU_CONCURRENT_GMEM` unset for normal operation. Setting either
+variable to `0` preserves Mesa's original register value for that path.
+
 1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261216.zip` from the [release assets](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) and extract the entire archive.
 2. Close the application. Drag its executable onto `turnip\vulkan\run-with-turnip.cmd`.
 3. Check the Vulkan device name in the application. On the test machine, it reads **Turnip Adreno (TM) 690** with **Vulkan 1.3.363**.
@@ -55,7 +61,7 @@ A separate local suite build scored **1,082 points (8.02 FPS)** in 3DMark Steel 
 
 ## Source and credits
 
-Start with the Mesa 26.3.1 release tarball. The [unified patch](patches/mesa-26.3.1-8280xp-woa.patch) and the [source overlay](mesa/) carry the same 57 file changes. Apply either one, then follow the [build guide](docs/BUILD.md).
+Start with the Mesa 26.3.1 release tarball. The [unified patch](patches/mesa-26.3.1-8280xp-woa.patch) and the [source overlay](mesa/) carry the same 59 file changes. Apply either one, then follow the [build guide](docs/BUILD.md).
 
 **KarenKastlana** is the project author. **Gemini** is a co-author. **GPT (OpenAI Codex)** contributed the ARM64EC entrypoint repair, build automation and Vulkan validation.
 

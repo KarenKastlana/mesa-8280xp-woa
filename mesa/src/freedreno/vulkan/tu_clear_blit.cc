@@ -13,6 +13,7 @@
 #include "util/format_rgb9e5.h"
 #include "util/format_srgb.h"
 #include "util/half_float.h"
+#include "util/u_debug.h"
 
 #include "common/freedreno_gpu_event.h"
 #include "common/freedreno_lrz.h"
@@ -2923,7 +2924,13 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
    /* note: could use "R8_UNORM" when no UBWC */
    bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */
    unsigned blit_param = 0;
-   if (src_format == PIPE_FORMAT_Y8_UNORM) {
+   bool use_3d_upload = false;
+#ifdef TU_HAS_WDDM
+   use_3d_upload = CHIP == A6XX &&
+                   info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                   debug_get_bool_option("TU_WDDM_3D_UPLOAD", false);
+#endif
+   if (src_format == PIPE_FORMAT_Y8_UNORM || use_3d_upload) {
       ops = &r3d_ops<CHIP>;
       blit_param = R3D_COPY;
       has_unaligned = false;
@@ -3917,6 +3924,36 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 
       block_size = MIN2(block_size, region_block_size);
    }
+
+#ifdef TU_HAS_WDDM
+   if (CHIP == A6XX && block_size >= 4 &&
+       debug_get_bool_option("TU_WDDM_CP_BUFFER_COPY", false)) {
+      /* This path uses CP memory accesses instead of the 2D color cache. */
+      cmd->state.cache.flush_bits |= TU_CMD_FLAG_ALL_CLEAN |
+                                    TU_CMD_FLAG_WAIT_FOR_IDLE;
+      tu_emit_cache_flush<CHIP>(cmd);
+      uint64_t bytes = 0;
+      for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) {
+         const VkBufferCopy2 &region = pCopyBufferInfo->pRegions[i];
+         uint64_t src = vk_buffer_address(&src_buffer->vk, region.srcOffset);
+         uint64_t dst = vk_buffer_address(&dst_buffer->vk, region.dstOffset);
+         bytes += region.size;
+         for (uint64_t copied = 0; copied < region.size;) {
+            const uint64_t chunk = MIN2(region.size - copied, 65536ull);
+            tu_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
+            tu_cs_emit(&cmd->cs, chunk / 4);
+            tu_cs_emit_qw(&cmd->cs, src + copied);
+            tu_cs_emit_qw(&cmd->cs, dst + copied);
+            copied += chunk;
+         }
+      }
+      cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
+                                    TU_CMD_FLAG_ALL_INVALIDATE;
+      tu_emit_cache_flush<CHIP>(cmd);
+      trace_end_copy_buffer(&cmd->trace, &cmd->cs, bytes, false);
+      return;
+   }
+#endif
 
    bool unaligned_store = false;
    uint32_t total_size = 0;

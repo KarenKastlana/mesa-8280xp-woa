@@ -32,7 +32,7 @@ diff --git a/meson.options b/meson.options
    type : 'array',
    value : ['msm'],
 -  choices : ['msm', 'kgsl', 'virtio', 'wsl'],
-+  choices : ['msm', 'kgsl', 'virtio', 'wsl', 'gsl'],
++  choices : ['msm', 'kgsl', 'virtio', 'wsl', 'gsl', 'wddm'],
    description : 'List of kernel-mode drivers to enable for freedreno ' +
                  'gallium and vulkan driver',
  )
@@ -430,10 +430,19 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
  if system_has_kms_drm and not with_platform_android
    tu_wsi = true
  endif
-@@ -130,6 +134,11 @@
+@@ -130,6 +134,20 @@
  if freedreno_kmds.contains('kgsl')
    tu_flags += '-DTU_HAS_KGSL'
    libtu_files += files('tu_knl_kgsl.cc')
++endif
++
++if freedreno_kmds.contains('wddm')
++  if host_machine.system() != 'windows' or freedreno_kmds.length() != 1
++    error('Experimental SC8280XP WDDM requires Windows and a single KMD')
++  endif
++  tu_flags += '-DTU_HAS_WDDM'
++  libtu_files += files('tu_knl_wddm.cc')
++  tu_deps += [cc.find_library('gdi32'), cc.find_library('d3d12'), cc.find_library('dxgi')]
 +endif
 +
 +if freedreno_kmds.contains('gsl')
@@ -442,7 +451,7 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
  endif
  
  if freedreno_kmds.contains('msm')
-@@ -202,6 +211,8 @@
+@@ -202,6 +220,8 @@
  libvulkan_freedreno = shared_library(
    'vulkan_freedreno',
    [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
@@ -451,7 +460,7 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
    include_directories : libtu_includes,
    link_with : [
      libfreedreno_ir3,
-@@ -226,7 +237,8 @@
+@@ -226,7 +246,8 @@
    c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
    cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
    gnu_symbol_visibility : 'hidden',
@@ -461,7 +470,7 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
    link_depends : vulkan_icd_link_depends,
    install : true,
  )
-@@ -246,18 +258,32 @@
+@@ -246,18 +267,32 @@
  
  icd_file_name = libname_prefix + 'vulkan_freedreno.' + libname_suffix
  
@@ -502,7 +511,7 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
    build_by_default : true,
    install_dir : with_vulkan_icd_dir,
    install_tag : 'runtime',
-@@ -269,14 +295,7 @@
+@@ -269,14 +304,7 @@
    'freedreno_devenv_icd',
    input : [vk_icd_gen, vk_api_xml],
    output : _dev_icdname,
@@ -521,7 +530,114 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
 diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.cc
 --- a/src/freedreno/vulkan/tu_buffer.cc
 +++ b/src/freedreno/vulkan/tu_buffer.cc
-@@ -224,9 +224,11 @@
+@@ -10,10 +10,47 @@
+ #include "tu_buffer.h"
+ 
+ #include "vk_android.h"
++#include "vk_common_entrypoints.h"
+ #include "vk_debug_utils.h"
+ 
+ #include "tu_device.h"
+ #include "tu_rmv.h"
++
++#ifdef TU_HAS_WDDM
++static bool
++wddm_external_buffer_supported(const struct tu_physical_device *physical,
++                               VkExternalMemoryHandleTypeFlags handles,
++                               VkBufferCreateFlags flags, VkBufferUsageFlags2 usage)
++{
++   const VkBufferUsageFlags2 transfer = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
++                                        VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
++   return physical->wddm_external_memory_types &&
++          handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT &&
++          flags == 0 && usage && !(usage & ~transfer);
++}
++
++static void
++wddm_external_buffer_requirements(const struct tu_physical_device *physical,
++                                  VkMemoryRequirements2 *requirements)
++{
++   requirements->memoryRequirements.memoryTypeBits = physical->wddm_external_memory_types;
++   auto dedicated = vk_find_struct(requirements->pNext, MEMORY_DEDICATED_REQUIREMENTS);
++   if (dedicated)
++      dedicated->requiresDedicatedAllocation = dedicated->prefersDedicatedAllocation = VK_TRUE;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++tu_wddm_GetBufferMemoryRequirements2(VkDevice device,
++                                    const VkBufferMemoryRequirementsInfo2 *info,
++                                    VkMemoryRequirements2 *requirements)
++{
++   vk_common_GetBufferMemoryRequirements2(device, info, requirements);
++   VK_FROM_HANDLE(tu_device, dev, device);
++   VK_FROM_HANDLE(tu_buffer, buffer, info->buffer);
++   if (buffer->wddm_external)
++      wddm_external_buffer_requirements(dev->physical_device, requirements);
++}
++#endif
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateBuffer(VkDevice _device,
+@@ -29,6 +66,18 @@
+    if (buffer == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++#ifdef TU_HAS_WDDM
++   const auto external = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   if (external && (external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)) {
++      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
++          !wddm_external_buffer_supported(device->physical_device, external->handleTypes,
++                                          pCreateInfo->flags, buffer->vk.usage)) {
++         vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
++      buffer->wddm_external = true;
++   }
++#endif
+    if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+       struct tu_instance *instance = device->physical_device->instance;
+       BITMASK_ENUM(tu_sparse_vma_flags) flags = 0;
+@@ -151,6 +200,17 @@
+          break;
+       }
+    }
++#ifdef TU_HAS_WDDM
++   const auto external = vk_find_struct_const(pInfo->pCreateInfo->pNext,
++                                             EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++   const auto usage2 = vk_find_struct_const(pInfo->pCreateInfo->pNext,
++                                           BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR);
++   if (external &&
++       wddm_external_buffer_supported(device->physical_device, external->handleTypes,
++                                      pInfo->pCreateInfo->flags,
++                                      usage2 ? usage2->usage : pInfo->pCreateInfo->usage))
++      wddm_external_buffer_requirements(device->physical_device, pMemoryRequirements);
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -163,6 +223,21 @@
+    VkExternalMemoryHandleTypeFlags export_flags = 0;
+    VkExternalMemoryHandleTypeFlags compat_flags = 0;
+    switch (pExternalBufferInfo->handleType) {
++#ifdef TU_HAS_WDDM
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT: {
++      VK_FROM_HANDLE(tu_physical_device, physical, physicalDevice);
++      const auto usage2 = vk_find_struct_const(pExternalBufferInfo->pNext,
++                                              BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR);
++      if (wddm_external_buffer_supported(physical, pExternalBufferInfo->handleType,
++                                         pExternalBufferInfo->flags,
++                                         usage2 ? usage2->usage : pExternalBufferInfo->usage)) {
++         flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
++                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++         compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
++      }
++      break;
++   }
++#endif
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+       flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+@@ -224,9 +299,11 @@
  
        TU_RMV(buffer_bind, dev, buffer);
  
@@ -539,7 +655,15 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
 --- a/src/freedreno/vulkan/tu_clear_blit.cc
 +++ b/src/freedreno/vulkan/tu_clear_blit.cc
-@@ -796,6 +796,7 @@
+@@ -13,6 +13,7 @@
+ #include "util/format_rgb9e5.h"
+ #include "util/format_srgb.h"
+ #include "util/half_float.h"
++#include "util/u_debug.h"
+ 
+ #include "common/freedreno_gpu_event.h"
+ #include "common/freedreno_lrz.h"
+@@ -796,6 +797,7 @@
  static void
  r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
  {
@@ -547,7 +671,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     if (FD_QUIRK(cmd->device->physical_device->info, QCTDD04536579)) {
        tu_cs_emit_wfi(cs);
        cs->rmw(A6XX_RB_DBG_ECO_CNTL(), {
-@@ -2006,6 +2007,7 @@
+@@ -2006,6 +2008,7 @@
  static void
  r3d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
  {
@@ -555,7 +679,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
     tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
                    CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-@@ -2017,6 +2019,7 @@
+@@ -2017,6 +2020,7 @@
  static void
  r3d_run_vis(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
  {
@@ -563,7 +687,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
     tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
                    CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-@@ -2028,6 +2031,7 @@
+@@ -2028,6 +2032,7 @@
  static void
  r3d_run_multi(struct tu_cmd_buffer *cmd, struct tu_cs *cs, unsigned count)
  {
@@ -571,7 +695,22 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
     tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
                    CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-@@ -3862,15 +3866,22 @@
+@@ -2919,7 +2924,13 @@
+    /* note: could use "R8_UNORM" when no UBWC */
+    bool has_unaligned = CHIP >= A7XX; /* If unaligned buffer copies are supported. */
+    unsigned blit_param = 0;
+-   if (src_format == PIPE_FORMAT_Y8_UNORM) {
++   bool use_3d_upload = false;
++#ifdef TU_HAS_WDDM
++   use_3d_upload = CHIP == A6XX &&
++                   info->imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
++                   debug_get_bool_option("TU_WDDM_3D_UPLOAD", false);
++#endif
++   if (src_format == PIPE_FORMAT_Y8_UNORM || use_3d_upload) {
+       ops = &r3d_ops<CHIP>;
+       blit_param = R3D_COPY;
+       has_unaligned = false;
+@@ -3862,15 +3873,22 @@
        uint32_t src_x = (src_va & 63) / block_size;
        uint32_t dst_x = (dst_va & 63) / block_size;
        uint32_t width = MIN2(MIN2(blocks, 0x4000 - src_x), 0x4000 - dst_x);
@@ -601,6 +740,43 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     }
  
     ops->teardown(cmd, cs);
+@@ -3906,6 +3924,36 @@
+ 
+       block_size = MIN2(block_size, region_block_size);
+    }
++
++#ifdef TU_HAS_WDDM
++   if (CHIP == A6XX && block_size >= 4 &&
++       debug_get_bool_option("TU_WDDM_CP_BUFFER_COPY", false)) {
++      /* This path uses CP memory accesses instead of the 2D color cache. */
++      cmd->state.cache.flush_bits |= TU_CMD_FLAG_ALL_CLEAN |
++                                    TU_CMD_FLAG_WAIT_FOR_IDLE;
++      tu_emit_cache_flush<CHIP>(cmd);
++      uint64_t bytes = 0;
++      for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) {
++         const VkBufferCopy2 &region = pCopyBufferInfo->pRegions[i];
++         uint64_t src = vk_buffer_address(&src_buffer->vk, region.srcOffset);
++         uint64_t dst = vk_buffer_address(&dst_buffer->vk, region.dstOffset);
++         bytes += region.size;
++         for (uint64_t copied = 0; copied < region.size;) {
++            const uint64_t chunk = MIN2(region.size - copied, 65536ull);
++            tu_cs_emit_pkt7(&cmd->cs, CP_MEMCPY, 5);
++            tu_cs_emit(&cmd->cs, chunk / 4);
++            tu_cs_emit_qw(&cmd->cs, src + copied);
++            tu_cs_emit_qw(&cmd->cs, dst + copied);
++            copied += chunk;
++         }
++      }
++      cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_MEM_WRITES |
++                                    TU_CMD_FLAG_ALL_INVALIDATE;
++      tu_emit_cache_flush<CHIP>(cmd);
++      trace_end_copy_buffer(&cmd->trace, &cmd->cs, bytes, false);
++      return;
++   }
++#endif
+ 
+    bool unaligned_store = false;
+    uint32_t total_size = 0;
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
@@ -613,7 +789,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
           .gmem_fast_clear_disable =
              !dev->physical_device->info->props.has_gmem_fast_clear,
           .concurrent_resolve =
-@@ -738,7 +738,19 @@
+@@ -738,7 +738,20 @@
           .depth_offset = depth_offset,
           .color_cache_size = color_cache_size,
           .color_offset = color_offset
@@ -622,7 +798,8 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +      static int ccu_mode = -1, ccu_gmem_mode = -1;
 +      if (ccu_mode < 0) {
 +         const char *e = getenv("TU_CCU_CONCURRENT");
-+         ccu_mode = (e && e[0]) ? atoi(e) : 2;
++         /* Mode 2 can corrupt sysmem background resolves on Adreno 690. */
++         ccu_mode = (e && e[0]) ? atoi(e) : 1;
 +         const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
 +         ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
 +      }
@@ -634,7 +811,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  }
  
-@@ -1412,6 +1424,14 @@
+@@ -1412,6 +1425,14 @@
        return true;
     }
  
@@ -649,7 +826,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return vsc->binning_possible && vsc->binning_useful;
  }
  
-@@ -1486,6 +1506,31 @@
+@@ -1486,6 +1507,31 @@
        cmd->state.rp.force_render_mode_reason =
           "Too many tiles and HW binning is not possible";
        return true;
@@ -681,7 +858,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     tu_autotune::render_mode optimal_mode =
-@@ -2326,6 +2371,11 @@
+@@ -2326,6 +2372,11 @@
           tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
           tu_cond_exec_end(cs);
        }
@@ -693,7 +870,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     if (CHIP == A7XX) {
-@@ -6598,6 +6648,7 @@
+@@ -6598,6 +6649,7 @@
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
           cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
@@ -701,7 +878,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
           switch (secondary->state.suspend_resume) {
           case SR_NONE:
-@@ -7179,6 +7230,7 @@
+@@ -7179,6 +7231,7 @@
     cmd->state.pass = pass;
     cmd->state.subpass = pass->subpasses;
     cmd->state.framebuffer = fb;
@@ -709,7 +886,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                        pRenderPassBegin->pNext);
     cmd->state.fdm_per_layer = pass->has_layered_fdm;
-@@ -7311,6 +7363,7 @@
+@@ -7311,6 +7364,7 @@
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
@@ -717,7 +894,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                        pRenderingInfo->pNext);
     cmd->state.fdm_per_layer =
-@@ -7639,6 +7692,22 @@
+@@ -7639,6 +7693,22 @@
      * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
      * so if they become active again, we reuse its old state.
      */
@@ -740,7 +917,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
        tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
     }
-@@ -9842,7 +9911,15 @@
+@@ -9842,7 +9912,15 @@
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -757,7 +934,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint16_t *local_size = shader->variant->local_size;
     const uint32_t *num_groups = info->blocks;
-@@ -9961,8 +10038,19 @@
+@@ -9961,8 +10039,19 @@
                                                        .localsizez = last_local_size[2] - 1));
        }
     } else {
@@ -851,7 +1028,15 @@ diff --git a/src/freedreno/vulkan/tu_cs_breadcrumbs.cc b/src/freedreno/vulkan/tu
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -125,6 +125,21 @@
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "tu_device.h"
++#include "tu_buffer.h"
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ #include "git_sha1.h"
+@@ -125,6 +126,21 @@
     _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
     _mesa_blake3_update(&ctx, &device->compiler_options,
                         sizeof(device->compiler_options));
@@ -873,7 +1058,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     _mesa_blake3_final(&ctx, blake3);
  
     memcpy(uuid, blake3, VK_UUID_SIZE);
-@@ -160,6 +175,9 @@
+@@ -160,6 +176,9 @@
  #endif
  #ifdef VK_USE_PLATFORM_WAYLAND_KHR
     .KHR_wayland_surface                 = true,
@@ -883,7 +1068,41 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #endif
  #ifdef VK_USE_PLATFORM_XCB_KHR
     .KHR_xcb_surface                     = true,
-@@ -268,7 +286,7 @@
+@@ -205,6 +224,10 @@
+ get_device_extensions(const struct tu_physical_device *device,
+                       struct vk_device_extension_table *ext)
+ {
++   bool enable_external_fd = true;
++#ifdef TU_HAS_WDDM
++   enable_external_fd = !debug_get_bool_option("TU_WDDM_WIN32_ONLY", false);
++#endif
+    bool has_gralloc = vk_android_get_ugralloc() != NULL;
+    /* device->has_raytracing contains the value of the SW fuse. If the
+     * device doesn't have a fuse (i.e. a740), we have to ignore it because
+@@ -236,11 +259,19 @@
+       .KHR_dynamic_rendering = true,
+       .KHR_dynamic_rendering_local_read = true,
+       .KHR_external_fence = true,
+-      .KHR_external_fence_fd = true,
++      .KHR_external_fence_fd = enable_external_fd,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++#ifdef TU_HAS_WDDM
++      .KHR_external_memory_win32 =
++         debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false),
++#endif
++      .KHR_external_memory_fd = enable_external_fd,
+       .KHR_external_semaphore = true,
+-      .KHR_external_semaphore_fd = true,
++      .KHR_external_semaphore_fd = enable_external_fd,
++#ifdef TU_HAS_WDDM
++      .KHR_external_semaphore_win32 =
++         debug_get_bool_option("TU_WDDM_EXTERNAL_SEMAPHORE", false),
++#endif
+       .KHR_format_feature_flags2 = true,
+       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
+       .KHR_get_memory_requirements2 = true,
+@@ -268,7 +299,7 @@
        .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
        .KHR_pipeline_executable_properties = true,
        .KHR_pipeline_library = true,
@@ -892,7 +1111,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
-@@ -648,7 +666,7 @@
+@@ -648,7 +679,7 @@
     /* VK_KHR_pipeline_executable_properties */
     features->pipelineExecutableInfo = true;
  
@@ -901,7 +1120,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     /* VK_KHR_present_id */
     features->presentId = true;
  
-@@ -897,11 +915,13 @@
+@@ -897,11 +928,13 @@
     /* VK_KHR_swapchain_maintenance1 */
     features->swapchainMaintenance1 = true;
  
@@ -915,7 +1134,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #endif
  
     /* VK_EXT_texel_buffer_alignment */
-@@ -971,9 +991,15 @@
+@@ -971,9 +1004,15 @@
  {
     memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
     memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
@@ -934,7 +1153,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     p->subgroupSize = tu_subgroup_size(pdevice);
     p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-@@ -1744,6 +1770,48 @@
+@@ -1744,6 +1783,48 @@
     case 7:
     case 8: {
        device->dev_info = info;
@@ -983,7 +1202,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->info = &device->dev_info;
  
        device->usable_gmem_size_gmem =
-@@ -1773,7 +1841,10 @@
+@@ -1773,7 +1854,10 @@
        goto fail_free_name;
     }
  
@@ -995,17 +1214,39 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     device->level1_dcache_size = util_cache_granularity();
     device->has_cached_non_coherent_memory =
-@@ -1924,7 +1995,8 @@
+@@ -1813,7 +1897,15 @@
+     * types are HOST_VISIBLE. However, certain apps may unconditionally
+     * expect us having non-HOST_VISIBLE memory.
+     */
+-   if (instance->drirc.misc.expose_device_local_only_memory_type) {
++   bool external_memory = false;
++#ifdef TU_HAS_WDDM
++   external_memory = debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false);
++#endif
++   if (instance->drirc.misc.expose_device_local_only_memory_type || external_memory) {
++#ifdef TU_HAS_WDDM
++      if (external_memory)
++         device->wddm_external_memory_types = 1u << device->memory.type_count;
++#endif
+       device->memory.types[device->memory.type_count] =
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+       device->memory.type_count++;
+@@ -1923,8 +2015,12 @@
+ #ifdef TU_USE_WSI_PLATFORM
     tu_wsi_finish(device);
  #endif
- 
+-
 -   close(device->local_fd);
++#ifdef TU_HAS_WDDM
++   tu_knl_wddm_physical_finish(device);
++#endif
++
 +   if (device->local_fd != -1)
 +      close(device->local_fd);
     if (device->master_fd != -1)
        close(device->master_fd);
  
-@@ -3049,7 +3121,7 @@
+@@ -3049,7 +3145,7 @@
      * is set, we pre-allocate a large VSC space so that performance testing can
      * get real data for GMEM without having to loop frames too many times.
      */
@@ -1014,7 +1255,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
        device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
     } else {
-@@ -3074,12 +3146,12 @@
+@@ -3074,12 +3170,12 @@
     }
  
     tu_bo_suballocator_init(&device->event_suballoc, device,
@@ -1029,7 +1270,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                            TU_BO_ALLOC_ALLOW_DUMP),
        "vis_stream_suballoc");
-@@ -3221,6 +3293,7 @@
+@@ -3221,6 +3317,7 @@
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
@@ -1037,7 +1278,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3228,6 +3301,7 @@
+@@ -3228,6 +3325,7 @@
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -1045,7 +1286,60 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3989,14 +4063,16 @@
+@@ -3722,7 +3820,11 @@
+    if (mem == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer) {
++   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer
++#ifdef TU_HAS_WDDM
++       && !(mem->vk.import_handle_type & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
++#endif
++       ) {
+       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+       /* Apparently, this is allowed */
+       *pMem = VK_NULL_HANDLE;
+@@ -3750,6 +3852,29 @@
+                            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
+    uint64_t alignment = align_info ? align_info->alignment : 0;
+ 
++#ifdef TU_HAS_WDDM
++   const VkImportMemoryWin32HandleInfoKHR *win32_info =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++   if (win32_info && win32_info->handleType) {
++      const VkMemoryDedicatedAllocateInfo *dedicated =
++         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++      struct tu_buffer *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : NULL;
++      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
++          win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
++          !win32_info->handle || win32_info->name || !buffer || !buffer->wddm_external ||
++          mem->vk.export_handle_types || (flags_info && flags_info->flags) ||
++          pAllocateInfo->memoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
++          !(device->physical_device->wddm_external_memory_types &
++            (1u << pAllocateInfo->memoryTypeIndex))) {
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      } else {
++         result = tu_wddm_import_buffer(device, &mem->vk.base, win32_info->handle,
++                                       buffer->vk.size, &mem->bo);
++         if (result == VK_SUCCESS)
++            mem->size = mem->vk.size = mem->bo->size;
++      }
++   } else
++#endif
+    if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -3815,8 +3940,8 @@
+    }
+ 
+    if (result == VK_SUCCESS && !mem->lazy) {
++      mem->iova = mem->bo->iova;
+       result = tu_add_to_heap(device, mem->bo);
+-      mem->iova = mem->bo->iova;
+    }
+ 
+    if (result != VK_SUCCESS) {
+@@ -3989,14 +4114,16 @@
  {
     VK_FROM_HANDLE(tu_device, device, _device);
  
@@ -1071,14 +1365,37 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
-@@ -98,6 +98,8 @@
+@@ -98,6 +98,12 @@
     uint8_t driver_uuid[VK_UUID_SIZE];
     uint8_t device_uuid[VK_UUID_SIZE];
     uint8_t cache_uuid[VK_UUID_SIZE];
 +   uint8_t device_luid[VK_LUID_SIZE];
 +   bool has_device_luid;
++#ifdef TU_HAS_WDDM
++   uint32_t wddm_adapter;
++   uint32_t wddm_external_memory_types;
++#endif
  
     struct wsi_device wsi_device;
+ 
+@@ -193,7 +199,7 @@
+ 
+    struct vk_sync_type syncobj_type;
+    struct vk_sync_timeline_type timeline_type;
+-   const struct vk_sync_type *sync_types[3];
++   const struct vk_sync_type *sync_types[4];
+ 
+    uint32_t device_count;
+ };
+@@ -319,6 +325,9 @@
+    struct tu_physical_device *physical_device;
+    uint32_t device_idx;
+    int fd;
++#ifdef TU_HAS_WDDM
++   struct tu_wddm_device *wddm;
++#endif
+ 
+    struct ir3_compiler *compiler;
  
 diff --git a/src/freedreno/vulkan/tu_dynamic_rendering.cc b/src/freedreno/vulkan/tu_dynamic_rendering.cc
 --- a/src/freedreno/vulkan/tu_dynamic_rendering.cc
@@ -1195,12 +1512,14 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
     }
  
     bo->map = NULL;
-@@ -338,7 +344,11 @@
+@@ -338,7 +344,13 @@
  VkResult
  tu_enumerate_devices(struct vk_instance *vk_instance)
  {
 -#ifdef TU_HAS_KGSL
-+#ifdef TU_HAS_GSL
++#ifdef TU_HAS_WDDM
++   return tu_knl_wddm_load(container_of(vk_instance, struct tu_instance, vk));
++#elif defined(TU_HAS_GSL)
 +   struct tu_instance *instance =
 +      container_of(vk_instance, struct tu_instance, vk);
 +   return tu_knl_gsl_load(instance);
@@ -1208,7 +1527,7 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
     struct tu_instance *instance =
        container_of(vk_instance, struct tu_instance, vk);
  
-@@ -377,6 +387,9 @@
+@@ -377,6 +389,9 @@
                                struct _drmDevice *drm_device,
                                struct vk_physical_device **out)
  {
@@ -1218,7 +1537,7 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
     struct tu_instance *instance =
        container_of(vk_instance, struct tu_instance, vk);
  
-@@ -492,4 +505,5 @@
+@@ -492,4 +507,5 @@
     drmFreeVersion(version);
  
     return result;
@@ -1228,7 +1547,7 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -57,6 +57,12 @@
+@@ -57,6 +57,17 @@
      * export file descriptor.
      */
     int shared_fd;
@@ -1238,13 +1557,28 @@ diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 +   void *gsl_priv;
 +   void *gsl_handle_ptr;
 +   uint32_t gsl_handle;
++#endif
++#ifdef TU_HAS_WDDM
++   uint64_t wddm_reserved_va;
++   uint64_t wddm_reserved_size;
++   uint32_t wddm_shared_resource;
  #endif
  
     bool implicit_sync : 1;
-@@ -269,6 +275,7 @@
+@@ -269,6 +280,17 @@
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
++#ifdef TU_HAS_WDDM
++VkResult tu_knl_wddm_load(struct tu_instance *instance);
++void tu_knl_wddm_physical_finish(struct tu_physical_device *device);
++VkResult tu_wddm_import_buffer(struct tu_device *dev, struct vk_object_base *base,
++                              HANDLE handle, uint64_t width, struct tu_bo **out);
++VKAPI_ATTR void VKAPI_CALL
++tu_wddm_GetBufferMemoryRequirements2(VkDevice device,
++                                    const VkBufferMemoryRequirementsInfo2 *info,
++                                    VkMemoryRequirements2 *requirements);
++#endif
 +VkResult tu_knl_gsl_load(struct tu_instance *instance);
  
  struct _drmVersion;
@@ -3029,6 +3363,1190 @@ new file mode 100644
 +   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
 +   return VK_SUCCESS;
 +}
+diff --git a/src/freedreno/vulkan/tu_knl_wddm.cc b/src/freedreno/vulkan/tu_knl_wddm.cc
+new file mode 100644
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_knl_wddm.cc
+@@ -0,0 +1,1179 @@
++/* Experimental SC8280XP backend. Adapted from strongtz/mesa
++ * 16f87fbcc8e1aced8b2778e4df639762974f9e34, src/freedreno/vulkan/tu_knl_wddm.cc.
++ * Keep the existing Win32 presentation path. QCT 4.49 only.
++ */
++#include <windows.h>
++#include <winternl.h>
++#include <d3dkmthk.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <memory>
++#include <new>
++#include <stdarg.h>
++#include <stdio.h>
++#include <vector>
++
++#include "tu_device.h"
++#include "tu_knl.h"
++#include "tu_cs.h"
++#include "util/os_time.h"
++#include "util/u_debug.h"
++#include "vk_fence.h"
++#include "vk_sync_dummy.h"
++
++using Microsoft::WRL::ComPtr;
++
++struct wddm_retired_bo {
++   struct tu_bo *bo;
++   std::vector<uint64_t> values;
++};
++
++struct tu_wddm_device {
++   D3DKMT_HANDLE handle;
++   D3DKMT_CREATEPAGINGQUEUE paging;
++   volatile LONG submission_sequence;
++   SRWLOCK retire_lock;
++   ComPtr<ID3D12Device> external_memory_device;
++   std::vector<struct wddm_sync *> completions;
++   std::vector<wddm_retired_bo> retired;
++};
++
++struct wddm_sync {
++   struct vk_sync base;
++   D3DKMT_HANDLE handle;
++   volatile uint64_t *cpu;
++   uint64_t target;
++   HANDLE export_handle;
++};
++
++static VkResult wddm_check_status(struct tu_device *dev);
++
++static void
++wddm_log_diagnostic(const char *format, ...)
++{
++   const char *path = getenv("TU_WDDM_FAILURE_LOG");
++   if (!path)
++      return;
++   FILE *file = fopen(path, "a");
++   if (!file)
++      return;
++   va_list args;
++   va_start(args, format);
++   vfprintf(file, format, args);
++   va_end(args);
++   fputc('\n', file);
++   fclose(file);
++}
++
++static void
++wddm_log_failure(const char *operation, NTSTATUS status, uint32_t detail)
++{
++   wddm_log_diagnostic("%s: NTSTATUS 0x%08lx, detail %u",
++                       operation, (unsigned long)status, detail);
++}
++
++static bool
++wddm_d3d12_buffer_desc(struct tu_device *dev, HANDLE handle,
++                      D3D12_RESOURCE_DESC *desc)
++{
++   ComPtr<ID3D12Resource> resource;
++   auto &d3d = dev->wddm->external_memory_device;
++   if (!d3d || !handle ||
++       FAILED(d3d->OpenSharedHandle(handle, IID_PPV_ARGS(&resource))))
++      return false;
++   D3D12_HEAP_PROPERTIES heap = {};
++   D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE;
++   *desc = resource->GetDesc();
++   return desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
++          desc->Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR &&
++          SUCCEEDED(resource->GetHeapProperties(&heap, &flags)) &&
++          heap.Type == D3D12_HEAP_TYPE_DEFAULT &&
++          (flags & D3D12_HEAP_FLAG_SHARED) &&
++          !(flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++wddm_GetMemoryWin32HandlePropertiesKHR(VkDevice device,
++                                      VkExternalMemoryHandleTypeFlagBits type,
++                                      HANDLE handle,
++                                      VkMemoryWin32HandlePropertiesKHR *properties)
++{
++   VK_FROM_HANDLE(tu_device, dev, device);
++   D3D12_RESOURCE_DESC desc;
++   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
++       !wddm_d3d12_buffer_desc(dev, handle, &desc) ||
++       desc.Width > UINT32_MAX - 65535)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   properties->memoryTypeBits = dev->physical_device->wddm_external_memory_types;
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++wddm_GetMemoryWin32HandleKHR(VkDevice, const VkMemoryGetWin32HandleInfoKHR *, HANDLE *)
++{
++   /* No external buffer or image capability advertises Win32 export. */
++   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++}
++
++static VkResult
++wddm_sync_init(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   auto dev = container_of(device, struct tu_device, vk);
++   auto s = (struct wddm_sync *)sync;
++   D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {};
++   create.hDevice = dev->wddm->handle;
++   create.Info.Type = D3DDDI_MONITORED_FENCE;
++   create.Info.Flags.Shared = 1;
++   create.Info.Flags.NtSecuritySharing = 1;
++   create.Info.MonitoredFence.InitialFenceValue = value;
++   create.Info.MonitoredFence.EngineAffinity = 1;
++   if (D3DKMTCreateSynchronizationObject2(&create) < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   s->handle = create.hSyncObject;
++   s->cpu = (volatile uint64_t *)create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
++   s->target = 1;
++   s->export_handle = NULL;
++   return VK_SUCCESS;
++}
++
++static void
++wddm_sync_finish(struct vk_device *, struct vk_sync *sync)
++{
++   auto s = (struct wddm_sync *)sync;
++   if (s->export_handle)
++      CloseHandle(s->export_handle);
++   D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
++   destroy.hSyncObject = s->handle;
++   D3DKMTDestroySynchronizationObject(&destroy);
++}
++
++static VkResult
++wddm_sync_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
++{
++   auto dev = container_of(device, struct tu_device, vk);
++   auto s = (struct wddm_sync *)sync;
++   if (!(sync->flags & VK_SYNC_IS_TIMELINE))
++      value = s->target;
++   D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {};
++   signal.hDevice = dev->wddm->handle;
++   signal.ObjectCount = 1;
++   signal.ObjectHandleArray = &s->handle;
++   signal.FenceValueArray = &value;
++   signal.Flags.AllowFenceRewind = 1;
++   NTSTATUS status = D3DKMTSignalSynchronizationObjectFromCpu(&signal);
++   if (status < 0)
++      mesa_loge("WDDM CPU signal value %llu failed: 0x%lx", (unsigned long long)value, status);
++   return status >= 0 ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++}
++
++static VkResult
++wddm_sync_reset(struct vk_device *, struct vk_sync *sync)
++{
++   ((struct wddm_sync *)sync)->target++;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_sync_get_value(struct vk_device *device, struct vk_sync *sync, uint64_t *value)
++{
++   *value = *((struct wddm_sync *)sync)->cpu;
++   MemoryBarrier();
++   return *value == UINT64_MAX ?
++      wddm_check_status(container_of(device, struct tu_device, vk)) : VK_SUCCESS;
++}
++
++static VkResult
++wddm_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *src)
++{
++   auto d = (struct wddm_sync *)dst;
++   auto s = (struct wddm_sync *)src;
++   struct wddm_sync replacement = {};
++   VkResult result = wddm_sync_init(device, &replacement.base, 0);
++   if (result != VK_SUCCESS)
++      return result;
++   wddm_sync_finish(device, dst);
++   d->handle = s->handle; d->cpu = s->cpu; d->target = s->target;
++   d->export_handle = s->export_handle;
++   s->handle = replacement.handle; s->cpu = replacement.cpu; s->target = 1;
++   s->export_handle = NULL;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t value,
++                enum vk_sync_wait_flags, uint64_t deadline)
++{
++   auto dev = container_of(device, struct tu_device, vk);
++   auto s = (struct wddm_sync *)sync;
++   if (!(sync->flags & VK_SYNC_IS_TIMELINE))
++      value = s->target;
++   uint64_t current = *s->cpu;
++   MemoryBarrier();
++   if (current == UINT64_MAX)
++      return wddm_check_status(dev);
++   if (current >= value)
++      return VK_SUCCESS;
++   uint64_t now = os_time_get_nano();
++   if (deadline <= now)
++      return VK_TIMEOUT;
++   DWORD timeout = deadline == UINT64_MAX ? INFINITE :
++      deadline <= now ? 0 : (DWORD)MIN2(DIV_ROUND_UP(deadline - now, 1000000), INFINITE - 1ULL);
++   HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
++   if (!event)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
++   wait.hDevice = dev->wddm->handle;
++   wait.ObjectCount = 1;
++   wait.ObjectHandleArray = &s->handle;
++   wait.FenceValueArray = &value;
++   wait.hAsyncEvent = event;
++   NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromCpu(&wait);
++   DWORD result = status >= 0 ? WaitForSingleObject(event, timeout) : WAIT_FAILED;
++   CloseHandle(event);
++   MemoryBarrier();
++   if (*s->cpu == UINT64_MAX)
++      return wddm_check_status(dev);
++   return result == WAIT_OBJECT_0 ? VK_SUCCESS : result == WAIT_TIMEOUT ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
++}
++
++static const struct vk_sync_type wddm_sync_type = {
++   .size = sizeof(struct wddm_sync),
++   .features = (enum vk_sync_features)(VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_TIMELINE |
++      VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL |
++      VK_SYNC_FEATURE_GPU_WAIT | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
++      VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL),
++   .init = wddm_sync_init,
++   .finish = wddm_sync_finish,
++   .signal = wddm_sync_signal,
++   .get_value = wddm_sync_get_value,
++   .reset = wddm_sync_reset,
++   .move = wddm_sync_move,
++   .wait = wddm_sync_wait,
++};
++
++static VkResult
++wddm_sync_import_win32_handle(struct vk_device *device, struct vk_sync *sync,
++                              HANDLE handle, const wchar_t *name)
++{
++   /* This experimental path currently supports unnamed NT handles. */
++   if (!handle || name)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   auto dev = container_of(device, struct tu_device, vk);
++   auto s = (struct wddm_sync *)sync;
++   HANDLE retained = NULL;
++   if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(),
++                        &retained, 0, FALSE, DUPLICATE_SAME_ACCESS))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open = {};
++   open.hNtHandle = retained;
++   open.hDevice = dev->wddm->handle;
++   NTSTATUS status = D3DKMTOpenSyncObjectFromNtHandle2(&open);
++   if (status < 0) {
++      mesa_logd("WDDM external semaphore open failed: 0x%lx", status);
++      CloseHandle(retained);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   if (!open.MonitoredFence.FenceValueCPUVirtualAddress) {
++      mesa_logd("WDDM external semaphore has no mapped fence counter");
++      D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
++      destroy.hSyncObject = open.hSyncObject;
++      D3DKMTDestroySynchronizationObject(&destroy);
++      CloseHandle(retained);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   wddm_sync_finish(device, sync);
++   s->handle = open.hSyncObject;
++   s->cpu = (volatile uint64_t *)open.MonitoredFence.FenceValueCPUVirtualAddress;
++   s->export_handle = retained;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_sync_share(const struct wddm_sync *sync, const SECURITY_ATTRIBUTES *security,
++                uint32_t access, HANDLE *handle)
++{
++   OBJECT_ATTRIBUTES attributes = {};
++   attributes.Length = sizeof(attributes);
++   if (security) {
++      attributes.SecurityDescriptor = security->lpSecurityDescriptor;
++      if (security->bInheritHandle)
++         attributes.Attributes = 0x00000002L; /* OBJ_INHERIT */
++   }
++   return D3DKMTShareObjects(1, &sync->handle, &attributes, access, handle) >= 0 ?
++      VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++}
++
++static VkResult
++wddm_sync_export_win32_handle(struct vk_device *, struct vk_sync *sync,
++                              HANDLE *handle)
++{
++   auto s = (struct wddm_sync *)sync;
++   if (!s->export_handle)
++      return wddm_sync_share(s, NULL, GENERIC_ALL, handle);
++
++   DWORD flags;
++   if (!GetHandleInformation(s->export_handle, &flags) ||
++       !DuplicateHandle(GetCurrentProcess(), s->export_handle,
++                        GetCurrentProcess(), handle, 0,
++                        (flags & HANDLE_FLAG_INHERIT) != 0, DUPLICATE_SAME_ACCESS))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_sync_set_win32_export_params(struct vk_device *, struct vk_sync *sync,
++                                  const void *security, uint32_t access,
++                                  const wchar_t *name)
++{
++   if (name)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   auto s = (struct wddm_sync *)sync;
++   return wddm_sync_share(s, (const SECURITY_ATTRIBUTES *)security, access,
++                          &s->export_handle);
++}
++
++static const struct vk_sync_type wddm_external_timeline_type = [] {
++   struct vk_sync_type type = wddm_sync_type;
++   /* Binary semaphore state uses a private counter in each payload. */
++   type.features = (enum vk_sync_features)(
++      (type.features & ~(VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_GPU_MULTI_WAIT |
++                         VK_SYNC_FEATURE_CPU_RESET)) |
++      VK_SYNC_FEATURE_WIN32_OPAQUE_ONLY);
++   type.reset = NULL;
++   type.import_win32_handle = wddm_sync_import_win32_handle;
++   type.export_win32_handle = wddm_sync_export_win32_handle;
++   type.set_win32_export_params = wddm_sync_set_win32_export_params;
++   return type;
++}();
++
++static void wddm_bo_release(struct tu_device *dev, struct tu_bo *bo);
++
++static void
++wddm_collect_retired(struct tu_device *dev)
++{
++   if (vk_device_is_lost_no_report(&dev->vk))
++      return;
++   auto w = dev->wddm;
++   AcquireSRWLockExclusive(&w->retire_lock);
++   for (size_t i = 0; i < w->retired.size();) {
++      auto &entry = w->retired[i];
++      bool complete = true;
++      for (size_t q = 0; q < entry.values.size(); q++) {
++         uint64_t value = *w->completions[q]->cpu;
++         complete &= value != UINT64_MAX && value >= entry.values[q];
++      }
++      if (!complete) {
++         i++;
++         continue;
++      }
++      MemoryBarrier();
++      wddm_bo_release(dev, entry.bo);
++      w->retired.erase(w->retired.begin() + i);
++   }
++   ReleaseSRWLockExclusive(&w->retire_lock);
++}
++
++static bool
++wddm_wait_paging(struct tu_device *dev, uint64_t value)
++{
++   auto fence = (volatile uint64_t *)dev->wddm->paging.FenceValueCPUVirtualAddress;
++   if (*fence < value) {
++      HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
++      if (!event)
++         return false;
++      D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
++      wait.hDevice = dev->wddm->handle;
++      wait.ObjectCount = 1;
++      wait.ObjectHandleArray = &dev->wddm->paging.hSyncObject;
++      wait.FenceValueArray = &value;
++      wait.hAsyncEvent = event;
++      NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromCpu(&wait);
++      DWORD waited = status >= 0 ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
++      CloseHandle(event);
++      if (waited != WAIT_OBJECT_0)
++         return false;
++   }
++   return *fence != UINT64_MAX && *fence >= value;
++}
++
++static VkResult
++wddm_device_init(struct tu_device *device)
++{
++   device->fd = -1;
++   auto w = new tu_wddm_device{};
++   if (!w)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (device->vk.enabled_extensions.KHR_external_memory_win32) {
++      LUID luid;
++      memcpy(&luid, device->physical_device->device_luid, sizeof(luid));
++      ComPtr<IDXGIFactory4> factory;
++      ComPtr<IDXGIAdapter1> adapter;
++      if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
++          FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) ||
++          FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
++                                   IID_PPV_ARGS(&w->external_memory_device)))) {
++         delete w;
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++      device->vk.dispatch_table.GetMemoryWin32HandlePropertiesKHR =
++         wddm_GetMemoryWin32HandlePropertiesKHR;
++      device->vk.dispatch_table.GetMemoryWin32HandleKHR = wddm_GetMemoryWin32HandleKHR;
++      device->vk.dispatch_table.GetBufferMemoryRequirements2 =
++         tu_wddm_GetBufferMemoryRequirements2;
++   }
++   D3DKMT_CREATEDEVICE create = {};
++   create.hAdapter = device->physical_device->wddm_adapter;
++   NTSTATUS status = D3DKMTCreateDevice(&create);
++   if (status >= 0) {
++      w->handle = create.hDevice;
++      w->paging.hDevice = w->handle;
++      status = D3DKMTCreatePagingQueue(&w->paging);
++   }
++   if (status < 0) {
++      if (w->handle) {
++         D3DKMT_DESTROYDEVICE destroy = {};
++         destroy.hDevice = w->handle;
++         D3DKMTDestroyDevice(&destroy);
++      }
++      delete w;
++      return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED, "WDDM device/paging creation: 0x%lx", status);
++   }
++   device->wddm = w;
++   return VK_SUCCESS;
++}
++
++static void
++wddm_device_finish(struct tu_device *device)
++{
++   if (!device->wddm)
++      return;
++   wddm_collect_retired(device);
++   for (auto &entry : device->wddm->retired)
++      wddm_bo_release(device, entry.bo);
++   for (auto sync : device->wddm->completions) {
++      wddm_sync_finish(&device->vk, &sync->base);
++      free(sync);
++   }
++   D3DDDI_DESTROYPAGINGQUEUE paging = {};
++   paging.hPagingQueue = device->wddm->paging.hPagingQueue;
++   D3DKMTDestroyPagingQueue(&paging);
++   D3DKMT_DESTROYDEVICE destroy = {};
++   destroy.hDevice = device->wddm->handle;
++   D3DKMTDestroyDevice(&destroy);
++   delete device->wddm;
++   device->wddm = NULL;
++}
++
++static int
++wddm_queue_new(struct tu_device *dev, struct tu_queue *queue)
++{
++   uint32_t data[16] = {64, 3, 8, 65536, 0, 0, 0, 65536};
++   D3DKMT_CREATECONTEXTVIRTUAL create = {};
++   create.hDevice = dev->wddm->handle;
++   create.EngineAffinity = 1;
++   create.pPrivateDriverData = data;
++   create.PrivateDriverDataSize = sizeof(data);
++   NTSTATUS status = D3DKMTCreateContextVirtual(&create);
++   if (status < 0) {
++      mesa_loge("WDDM context creation: 0x%lx", status);
++      return -1;
++   }
++   queue->msm_queue_id = create.hContext;
++   queue->wddm_completion = (struct wddm_sync *)calloc(1, sizeof(struct wddm_sync));
++   if (!queue->wddm_completion ||
++       wddm_sync_init(&dev->vk, &queue->wddm_completion->base, 0) != VK_SUCCESS) {
++      D3DKMT_DESTROYCONTEXT destroy = {};
++      destroy.hContext = create.hContext;
++      D3DKMTDestroyContext(&destroy);
++      free(queue->wddm_completion);
++      return -1;
++   }
++   queue->wddm_completion->base.flags = VK_SYNC_IS_TIMELINE;
++   queue->wddm_completion->target = 0;
++   dev->wddm->completions.push_back(queue->wddm_completion);
++   return 0;
++}
++
++static void
++wddm_queue_close(struct tu_device *dev, struct tu_queue *queue)
++{
++   D3DKMT_DESTROYCONTEXT destroy = {};
++   destroy.hContext = queue->msm_queue_id;
++   D3DKMTDestroyContext(&destroy);
++   wddm_collect_retired(dev);
++}
++
++static VkResult
++wddm_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
++{
++   if (reserve)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   D3DKMT_UNLOCK2 unlock = {};
++   unlock.hDevice = dev->wddm->handle;
++   unlock.hAllocation = bo->gem_handle;
++   if (D3DKMTUnlock2(&unlock) < 0)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   bo->map = NULL;
++   return VK_SUCCESS;
++}
++
++static void
++wddm_bo_release(struct tu_device *dev, struct tu_bo *bo)
++{
++   if (bo->map)
++      wddm_bo_unmap(dev, bo, false);
++   if (bo->iova || bo->wddm_reserved_va) {
++      D3DKMT_FREEGPUVIRTUALADDRESS release = {};
++      release.hAdapter = dev->physical_device->wddm_adapter;
++      release.BaseAddress = bo->wddm_reserved_va ? bo->wddm_reserved_va : bo->iova;
++      release.Size = bo->wddm_reserved_va ? bo->wddm_reserved_size : bo->size;
++      D3DKMTFreeGpuVirtualAddress(&release);
++   }
++   if (bo->gem_handle || bo->wddm_shared_resource) {
++      D3DKMT_DESTROYALLOCATION2 destroy = {};
++      destroy.hDevice = dev->wddm->handle;
++      if (bo->wddm_shared_resource) {
++         destroy.hResource = bo->wddm_shared_resource;
++      } else {
++         destroy.phAllocationList = &bo->gem_handle;
++         destroy.AllocationCount = 1;
++      }
++      D3DKMTDestroyAllocation2(&destroy);
++   }
++   free(bo);
++}
++
++VkResult
++tu_wddm_import_buffer(struct tu_device *dev, struct vk_object_base *base,
++                      HANDLE handle, uint64_t width, struct tu_bo **out)
++{
++   D3D12_RESOURCE_DESC desc;
++   if (!wddm_d3d12_buffer_desc(dev, handle, &desc) ||
++       desc.Width != width || desc.Width > UINT32_MAX - 65535)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   auto allocation_info =
++      dev->wddm->external_memory_device->GetResourceAllocationInfo(0, 1, &desc);
++   if (allocation_info.SizeInBytes < width || allocation_info.SizeInBytes > UINT32_MAX ||
++       (allocation_info.SizeInBytes & 4095))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {};
++   query.hDevice = dev->wddm->handle;
++   query.hNtHandle = handle;
++   if (D3DKMTQueryResourceInfoFromNtHandle(&query) < 0 || query.NumAllocations != 1)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   auto runtime = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[query.PrivateRuntimeDataSize]);
++   auto resource = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[query.ResourcePrivateDriverDataSize]);
++   auto allocations = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[query.TotalPrivateDriverDataSize]);
++   if (!runtime || !resource || !allocations)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
++   if (!bo)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   D3DDDI_OPENALLOCATIONINFO2 allocation = {};
++   D3DKMT_OPENRESOURCEFROMNTHANDLE open = {};
++   open.hDevice = query.hDevice;
++   open.hNtHandle = handle;
++   open.NumAllocations = 1;
++   open.pOpenAllocationInfo2 = &allocation;
++   open.PrivateRuntimeDataSize = query.PrivateRuntimeDataSize;
++   open.pPrivateRuntimeData = runtime.get();
++   open.ResourcePrivateDriverDataSize = query.ResourcePrivateDriverDataSize;
++   open.pResourcePrivateDriverData = resource.get();
++   open.TotalPrivateDriverDataBufferSize = query.TotalPrivateDriverDataSize;
++   open.pTotalPrivateDriverDataBuffer = allocations.get();
++   NTSTATUS status = D3DKMTOpenResourceFromNtHandle(&open);
++   if (status < 0 || !open.hResource || !allocation.hAllocation) {
++      bo->wddm_shared_resource = open.hResource;
++      wddm_bo_release(dev, bo);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   bo->wddm_shared_resource = open.hResource;
++   bo->gem_handle = allocation.hAllocation;
++   bo->size = allocation_info.SizeInBytes;
++
++   D3DDDI_MAPGPUVIRTUALADDRESS map = {};
++   map.hPagingQueue = dev->wddm->paging.hPagingQueue;
++   map.hAllocation = bo->gem_handle;
++   map.SizeInPages = bo->size / 4096;
++   map.MinimumAddress = dev->physical_device->va_start;
++   map.MaximumAddress = map.MinimumAddress + dev->physical_device->va_size - 1;
++   map.Protection.Write = 1;
++   status = D3DKMTMapGpuVirtualAddress(&map);
++   if (status >= 0) {
++      bo->iova = map.VirtualAddress;
++      if (!wddm_wait_paging(dev, map.PagingFenceValue))
++         status = (NTSTATUS)0xc0000001;
++   }
++   if (status >= 0) {
++      D3DDDI_MAKERESIDENT resident = {};
++      resident.hPagingQueue = dev->wddm->paging.hPagingQueue;
++      resident.NumAllocations = 1;
++      resident.AllocationList = &bo->gem_handle;
++      status = D3DKMTMakeResident(&resident);
++      if (status >= 0 && !wddm_wait_paging(dev, resident.PagingFenceValue))
++         status = (NTSTATUS)0xc0000001;
++   }
++   if (status < 0) {
++      wddm_bo_release(dev, bo);
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "WDDM shared buffer mapping/residency: 0x%lx", status);
++   }
++
++   bo->refcnt = 1;
++   bo->base = base;
++   bo->name = tu_debug_bos_add(dev, bo->size, "D3D12 shared buffer");
++   tu_dump_bo_init(dev, bo);
++   *out = bo;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
++             struct tu_bo **out, uint64_t size, uint64_t alignment,
++             uint64_t requested_va, VkMemoryPropertyFlags properties,
++             enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy,
++             const char *name)
++{
++   wddm_collect_retired(dev);
++   if (lazy || size > UINT32_MAX - 65535)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   alignment = MAX2(alignment, 65536);
++   if (alignment & (alignment - 1))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   if (requested_va && (requested_va & (MAX2(alignment, 4096) - 1)))
++      return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
++   auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
++   if (!bo)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   bo->size = align64(size, 65536);
++   alignas(8) uint32_t data[304 / 4] = {};
++   data[0] = sizeof(data);
++   data[4] = bo->size;
++   data[6] = MAX2(alignment, 4096);
++   data[14] = 1;
++   data[52] = 7;
++   if ((properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ||
++       debug_get_bool_option("TU_WDDM_CACHED", false))
++      data[15] = 1u << 7;
++   data[57] = bo->size;
++   data[58] = 1;
++   data[59] = bo->size;
++   data[60] = bo->size;
++   data[61] = 1;
++   data[62] = 1;
++   data[63] = bo->size;
++   data[65] = bo->size;
++   D3DDDI_ALLOCATIONINFO2 info = {};
++   info.pPrivateDriverData = data;
++   info.PrivateDriverDataSize = sizeof(data);
++   D3DKMT_CREATEALLOCATION create = {};
++   create.hDevice = dev->wddm->handle;
++   create.NumAllocations = 1;
++   create.pAllocationInfo2 = &info;
++   NTSTATUS status = D3DKMTCreateAllocation2(&create);
++   bo->gem_handle = info.hAllocation;
++   bool address_failed = false;
++   if (status >= 0) {
++      D3DDDI_MAPGPUVIRTUALADDRESS map = {};
++      map.hPagingQueue = dev->wddm->paging.hPagingQueue;
++      map.hAllocation = bo->gem_handle;
++      map.SizeInPages = bo->size / 4096;
++      map.BaseAddress = requested_va;
++      map.MinimumAddress = dev->physical_device->va_start;
++      map.MaximumAddress = dev->physical_device->va_start + dev->physical_device->va_size - 1;
++      map.Protection.Write = 1;
++      uint64_t va_alignment = alignment;
++      if (flags & TU_BO_ALLOC_NO_32B_ROLLOVER)
++         va_alignment = MAX2(va_alignment, util_next_power_of_two64(bo->size));
++      if (requested_va || va_alignment > 4096) {
++         D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {};
++         reserve.hAdapter = dev->physical_device->wddm_adapter;
++         reserve.BaseAddress = requested_va;
++         reserve.MinimumAddress = align64(map.MinimumAddress, 65536);
++         reserve.MaximumAddress = (map.MaximumAddress + 1) & ~65535ULL;
++         reserve.Size = requested_va ? bo->size : bo->size + va_alignment - 65536;
++         status = D3DKMTReserveGpuVirtualAddress(&reserve);
++         if (status >= 0) {
++            bo->wddm_reserved_va = reserve.VirtualAddress;
++            bo->wddm_reserved_size = reserve.Size;
++            map.BaseAddress = requested_va ? requested_va : align64(reserve.VirtualAddress, va_alignment);
++         }
++      }
++      if (status >= 0)
++         status = D3DKMTMapGpuVirtualAddress(&map);
++      address_failed = status < 0;
++      if (status >= 0) {
++         bo->iova = map.VirtualAddress;
++         if (!wddm_wait_paging(dev, map.PagingFenceValue))
++            status = (NTSTATUS)0xc0000001;
++      }
++   }
++   if (status >= 0) {
++      D3DDDI_MAKERESIDENT resident = {};
++      resident.hPagingQueue = dev->wddm->paging.hPagingQueue;
++      resident.NumAllocations = 1;
++      resident.AllocationList = &bo->gem_handle;
++      status = D3DKMTMakeResident(&resident);
++      if (status >= 0 && !wddm_wait_paging(dev, resident.PagingFenceValue))
++         status = (NTSTATUS)0xc0000001;
++   }
++   if (status < 0) {
++      mesa_loge("WDDM allocation %s size=%llu VA=0x%llx handle=%u VA-end=0x%llx mapping=%u failed: 0x%lx", name,
++                (unsigned long long)size, (unsigned long long)bo->iova, bo->gem_handle,
++                (unsigned long long)(dev->physical_device->va_start + dev->physical_device->va_size),
++                address_failed, status);
++      wddm_bo_release(dev, bo);
++      if (requested_va && address_failed)
++         return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "WDDM allocation %s: 0x%lx", name, status);
++   }
++   /* Mesa 26.3.1 has no KMD unmap callback. Keep Lock2 paired with
++    * Unlock2 at final allocation release, including repeated Vulkan maps. */
++   bo->never_unmap = true;
++   bo->refcnt = 1;
++   bo->base = base;
++   bo->name = tu_debug_bos_add(dev, bo->size, name);
++   tu_dump_bo_init(dev, bo);
++   *out = bo;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wddm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *address)
++{
++   if (address || bo->wddm_shared_resource)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   D3DKMT_LOCK2 lock = {};
++   lock.hDevice = dev->wddm->handle;
++   lock.hAllocation = bo->gem_handle;
++   NTSTATUS status = D3DKMTLock2(&lock);
++   if (status < 0)
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "WDDM Lock2: 0x%lx", status);
++   bo->map = lock.pData;
++   return VK_SUCCESS;
++}
++
++static void
++wddm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++{
++   if (!p_atomic_dec_zero(&bo->refcnt))
++      return;
++   tu_debug_bos_del(dev, bo);
++   tu_dump_bo_del(dev, bo);
++   AcquireSRWLockExclusive(&dev->wddm->retire_lock);
++   wddm_retired_bo entry = {bo, {}};
++   for (auto sync : dev->wddm->completions)
++      entry.values.push_back(p_atomic_read(&sync->target));
++   dev->wddm->retired.push_back(std::move(entry));
++   ReleaseSRWLockExclusive(&dev->wddm->retire_lock);
++   wddm_collect_retired(dev);
++}
++
++static void wddm_bo_allow_dump(struct tu_device *, struct tu_bo *) {}
++static int
++wddm_timestamp_sample(struct tu_device *dev, uint64_t *value,
++                      uint64_t *cpu_value, uint64_t *deviation)
++{
++   struct tu_bo *bo = NULL;
++   if (wddm_bo_init(dev, &dev->vk.base, &bo, 65536, 65536, 0,
++                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++                     TU_BO_ALLOC_NO_FLAGS, NULL, "timestamp calibration") != VK_SUCCESS)
++      return -1;
++   D3DKMT_CREATECONTEXTVIRTUAL context = {};
++   struct wddm_sync sync = {};
++   bool sync_created = false;
++   int result = -1;
++   uint32_t context_data[16] = {64, 3, 8, 65536, 0, 0, 0, 65536};
++   context.hDevice = dev->wddm->handle;
++   context.EngineAffinity = 1;
++   context.pPrivateDriverData = context_data;
++   context.PrivateDriverDataSize = sizeof(context_data);
++   if (wddm_bo_map(dev, bo, NULL) == VK_SUCCESS &&
++       D3DKMTCreateContextVirtual(&context) >= 0 &&
++       wddm_sync_init(&dev->vk, &sync.base, 0) == VK_SUCCESS) {
++      sync_created = true;
++      auto words = (uint32_t *)bo->map;
++      auto timestamp = (volatile uint64_t *)(words + 1024);
++      *timestamp = 0;
++      struct tu_cs cs;
++      tu_cs_init_external(&cs, dev, words, words + 4, bo->iova, true);
++      tu_cs_begin(&cs);
++      tu_cs_reserve_space(&cs, 4);
++      cs.reg_to_mem(bo->iova + 4096, CP_ALWAYS_ON_COUNTER(A6XX));
++      tu_cs_end(&cs);
++      uint32_t data[56] = {};
++      data[0] = 0xccaabbee; data[2] = sizeof(data); data[4] = 3;
++      data[13] = 0xfadcab01; data[14] = 52; data[17] = 1;
++      data[26] = 0xfadcab02; data[27] = 112;
++      data[28] = 0xcccc0001; data[29] = 104; data[38] = 1;
++      data[49] = cs.cur - cs.start;
++      data[50] = bo->iova; data[51] = bo->iova >> 32;
++      data[54] = 0xfadcab00; data[55] = 8;
++      D3DKMT_SUBMITCOMMAND submit = {};
++      submit.Commands = bo->iova;
++      submit.CommandLength = data[49] * 4;
++      submit.BroadcastContextCount = 1;
++      submit.BroadcastContext[0] = context.hContext;
++      submit.pPrivateDriverData = data;
++      submit.PrivateDriverDataSize = sizeof(data);
++      MemoryBarrier();
++      UINT64 one = 1;
++      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {};
++      signal.BroadcastContextCount = 1;
++      signal.BroadcastContextArray = &context.hContext;
++      signal.ObjectCount = 1;
++      signal.ObjectHandleArray = &sync.handle;
++      signal.MonitoredFenceValueArray = &one;
++      LARGE_INTEGER before, after, frequency;
++      QueryPerformanceFrequency(&frequency);
++      QueryPerformanceCounter(&before);
++      if (D3DKMTSubmitCommand(&submit) >= 0 &&
++          D3DKMTSignalSynchronizationObjectFromGpu2(&signal) >= 0 &&
++          wddm_sync_wait(&dev->vk, &sync.base, 1, VK_SYNC_WAIT_COMPLETE,
++                          os_time_get_absolute_timeout(5000000000ULL)) == VK_SUCCESS) {
++         MemoryBarrier();
++         *value = *timestamp;
++         QueryPerformanceCounter(&after);
++         if (cpu_value)
++            *cpu_value = after.QuadPart;
++         if (deviation)
++            *deviation = (after.QuadPart - before.QuadPart) * 1000000000ULL / frequency.QuadPart + 53;
++         result = 0;
++      }
++   }
++   if (context.hContext) {
++      D3DKMT_DESTROYCONTEXT destroy = {};
++      destroy.hContext = context.hContext;
++      D3DKMTDestroyContext(&destroy);
++   }
++   if (sync_created)
++      wddm_sync_finish(&dev->vk, &sync.base);
++   tu_debug_bos_del(dev, bo);
++   tu_dump_bo_del(dev, bo);
++   wddm_bo_release(dev, bo);
++   return result;
++}
++
++static int
++wddm_timestamp(struct tu_device *dev, uint64_t *value)
++{
++   return wddm_timestamp_sample(dev, value, NULL, NULL);
++}
++
++static int wddm_suspend_count(struct tu_device *, uint64_t *value) { *value = 0; return 0; }
++static VkResult wddm_check_status(struct tu_device *dev)
++{
++   D3DKMT_GETDEVICESTATE state = {};
++   state.hDevice = dev->wddm->handle;
++   state.StateType = D3DKMT_DEVICESTATE_EXECUTION;
++   NTSTATUS status = D3DKMTGetDeviceState(&state);
++   if (status < 0 || state.ExecutionState != D3DKMT_DEVICEEXECUTION_ACTIVE) {
++      wddm_log_failure("GetDeviceState", status, state.ExecutionState);
++      if (getenv("TU_WDDM_FAILURE_LOG")) {
++         D3DKMT_GETDEVICESTATE fault = {};
++         fault.hDevice = state.hDevice;
++         fault.StateType = D3DKMT_DEVICESTATE_PAGE_FAULT;
++         NTSTATUS fault_status = D3DKMTGetDeviceState(&fault);
++         wddm_log_diagnostic("device=%u submit=%u fault status=0x%08lx VA=0x%llx stage=%u seq=%llu",
++                            state.hDevice, dev->submit_count, (unsigned long)fault_status,
++                            (unsigned long long)fault.PageFaultState.FaultedVirtualAddress,
++                            (unsigned)fault.PageFaultState.FaultedPipelineStage,
++                            (unsigned long long)fault.PageFaultState.FaultedPrimitiveAPISequenceNumber);
++      }
++      return vk_device_set_lost(&dev->vk, "WDDM device is not active");
++   }
++   return VK_SUCCESS;
++}
++
++
++using wddm_submit = std::vector<struct tu_cs_entry>;
++static void *wddm_submit_create(struct tu_device *) { return new wddm_submit; }
++static void wddm_submit_finish(struct tu_device *, void *submit) { delete (wddm_submit *)submit; }
++static void wddm_submit_add(struct tu_device *, void *submit, struct tu_cs_entry *entries, unsigned count)
++{
++   auto s = (wddm_submit *)submit;
++   s->insert(s->end(), entries, entries + count);
++}
++
++static VkResult
++wddm_queue_submit(struct tu_queue *queue, void *submission,
++                   struct vk_sync_wait *waits, uint32_t wait_count,
++                   struct vk_sync_signal *signals, uint32_t signal_count,
++                   struct tu_u_trace_submission_data *)
++{
++   auto dev = queue->device;
++   auto entries = (wddm_submit *)submission;
++   const char *trace_app = getenv("TU_WDDM_TRACE_APP");
++   const char *app = dev->instance->vk.app_info.app_name;
++   const bool trace = trace_app && app && strstr(app, trace_app);
++   if (trace)
++      wddm_log_diagnostic("submit=%u ctx=%u IBs=%zu waits=%u signals=%u completion=%llu/%llu",
++                         dev->submit_count, queue->msm_queue_id, entries->size(), wait_count,
++                         signal_count, (unsigned long long)*queue->wddm_completion->cpu,
++                         (unsigned long long)queue->gfx_timepoint);
++   for (uint32_t i = 0; i < wait_count; i++) {
++      auto sync = (struct wddm_sync *)waits[i].sync;
++      UINT64 value = (sync->base.flags & VK_SYNC_IS_TIMELINE) ? waits[i].wait_value : sync->target;
++      if (trace)
++         wddm_log_diagnostic("  wait handle=%u counter=%llu target=%llu", sync->handle,
++                            (unsigned long long)*sync->cpu, (unsigned long long)value);
++      D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {};
++      wait.hContext = queue->msm_queue_id;
++      wait.ObjectCount = 1;
++      wait.ObjectHandleArray = &sync->handle;
++      wait.MonitoredFenceValueArray = &value;
++      NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromGpu(&wait);
++      if (status < 0) {
++         wddm_log_failure("WaitForSynchronizationObjectFromGpu", status, i);
++         return vk_device_set_lost(&dev->vk, "WDDM GPU wait failed");
++      }
++      if (!(sync->base.flags & VK_SYNC_IS_TIMELINE))
++         sync->target++;
++   }
++   const bool split = debug_get_bool_option("TU_WDDM_SPLIT_IB", false);
++   if (!split && entries->size() > (65536 - 200) / 24)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   for (size_t first = 0; first < entries->size();) {
++      const uint32_t count = split ? 1 : entries->size();
++      uint32_t size = 200 + count * 24;
++      std::vector<uint32_t> data(size / 4, 0);
++      data[0] = 0xccaabbee;
++      data[2] = size;
++      data[4] = 3;
++      data[13] = 0xfadcab01;
++      data[14] = 52;
++      data[17] = split ? InterlockedIncrement(&dev->wddm->submission_sequence) :
++                         dev->submit_count + 1;
++      data[26] = 0xfadcab02;
++      data[27] = 88 + count * 24;
++      data[28] = 0xcccc0001;
++      data[29] = 80 + count * 24;
++      data[38] = count;
++      for (uint32_t i = 0; i < count; i++) {
++         const auto &entry = (*entries)[first + i];
++         if (entry.size / 4 >= (1u << 20))
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         uint64_t address = entry.bo->iova + entry.offset;
++         data[49 + 6 * i] = entry.size / 4;
++         data[50 + 6 * i] = address;
++         data[51 + 6 * i] = address >> 32;
++      }
++      data[size / 4 - 2] = 0xfadcab00;
++      data[size / 4 - 1] = 8;
++      D3DKMT_SUBMITCOMMAND submit = {};
++      submit.Commands = (*entries)[first].bo->iova + (*entries)[first].offset;
++      submit.CommandLength = (*entries)[first].size;
++      submit.BroadcastContextCount = 1;
++      submit.BroadcastContext[0] = queue->msm_queue_id;
++      submit.pPrivateDriverData = data.data();
++      submit.PrivateDriverDataSize = size;
++      MemoryBarrier();
++      NTSTATUS status = D3DKMTSubmitCommand(&submit);
++      if (status < 0) {
++         wddm_log_failure("SubmitCommand", status, count);
++         mesa_loge("WDDM submit/fence failed: 0x%lx, IB count=%u", status, count);
++         return vk_device_set_lost(&dev->vk, "WDDM submit/fence failed: 0x%lx", status);
++      }
++      if (split && trace) {
++         auto completion = queue->wddm_completion;
++         uint64_t value = ++queue->gfx_timepoint;
++         D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 marker = {};
++         marker.BroadcastContextCount = 1;
++         marker.BroadcastContextArray = &queue->msm_queue_id;
++         marker.ObjectCount = 1;
++         marker.ObjectHandleArray = &completion->handle;
++         marker.MonitoredFenceValueArray = &value;
++         NTSTATUS marker_status = D3DKMTSignalSynchronizationObjectFromGpu2(&marker);
++         wddm_log_diagnostic("  IB %zu/%zu VA=%llx dwords=%u marker=%llu status=%08lx",
++                            first, entries->size(), (unsigned long long)submit.Commands,
++                            submit.CommandLength / 4, (unsigned long long)value,
++                            (unsigned long)marker_status);
++         if (marker_status < 0)
++            return vk_device_set_lost(&dev->vk, "WDDM IB diagnostic marker failed");
++         p_atomic_set(&completion->target, value);
++         const uint64_t deadline = os_time_get_nano() + 8000000000ull;
++         VkResult result = wddm_sync_wait(&dev->vk, &completion->base, value,
++                                          VK_SYNC_WAIT_COMPLETE, deadline);
++         wddm_log_diagnostic("  IB %zu completion counter=%llu status=%d",
++                            first, (unsigned long long)*completion->cpu, result);
++         if (result != VK_SUCCESS)
++            return vk_device_set_lost(&dev->vk, "WDDM IB diagnostic wait failed");
++      }
++      first += count;
++   }
++   for (uint32_t i = 0; i <= signal_count; i++) {
++      auto sync = i < signal_count ? (struct wddm_sync *)signals[i].sync : queue->wddm_completion;
++      UINT64 value = i < signal_count ?
++         ((sync->base.flags & VK_SYNC_IS_TIMELINE) ? signals[i].signal_value : sync->target) :
++         ++queue->gfx_timepoint;
++      if (trace)
++         wddm_log_diagnostic("  signal handle=%u counter=%llu target=%llu", sync->handle,
++                            (unsigned long long)*sync->cpu, (unsigned long long)value);
++      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {};
++      signal.BroadcastContextCount = 1;
++      signal.BroadcastContextArray = &queue->msm_queue_id;
++      signal.Flags.AllowFenceRewind = 1;
++      signal.ObjectCount = 1;
++      signal.ObjectHandleArray = &sync->handle;
++      signal.MonitoredFenceValueArray = &value;
++      NTSTATUS status = D3DKMTSignalSynchronizationObjectFromGpu2(&signal);
++      if (status < 0) {
++         wddm_log_failure("SignalSynchronizationObjectFromGpu2", status, i);
++         return vk_device_set_lost(&dev->vk, "WDDM GPU signal failed");
++      }
++      if (i == signal_count)
++         p_atomic_set(&sync->target, value);
++   }
++   queue->fence = (uint32_t)queue->gfx_timepoint;
++   wddm_collect_retired(dev);
++   return wddm_check_status(dev);
++}
++
++static VkResult wddm_queue_wait(struct tu_queue *queue, uint32_t fence, uint64_t timeout)
++{
++   if (!queue->gfx_timepoint)
++      return wddm_check_status(queue->device);
++   uint64_t value = queue->gfx_timepoint - (uint32_t)((uint32_t)queue->gfx_timepoint - fence);
++   return wddm_sync_wait(&queue->device->vk, &queue->wddm_completion->base,
++                         value, VK_SYNC_WAIT_COMPLETE, os_time_get_absolute_timeout(timeout));
++}
++
++static const struct tu_knl wddm_knl = {
++   .name = "wddm",
++   .device_init = wddm_device_init,
++   .device_finish = wddm_device_finish,
++   .device_get_gpu_timestamp = wddm_timestamp,
++   .device_get_suspend_count = wddm_suspend_count,
++   .device_check_status = wddm_check_status,
++   .submitqueue_new = wddm_queue_new,
++   .submitqueue_close = wddm_queue_close,
++   .bo_init = wddm_bo_init,
++   .bo_map = wddm_bo_map,
++   .bo_allow_dump = wddm_bo_allow_dump,
++   .bo_finish = wddm_bo_finish,
++   .submit_create = wddm_submit_create,
++   .submit_finish = wddm_submit_finish,
++   .submit_add_entries = wddm_submit_add,
++   .queue_submit = wddm_queue_submit,
++   .queue_wait_fence = wddm_queue_wait,
++};
++
++void
++tu_knl_wddm_physical_finish(struct tu_physical_device *device)
++{
++   if (device->wddm_adapter) {
++      D3DKMT_CLOSEADAPTER close = {};
++      close.hAdapter = device->wddm_adapter;
++      D3DKMTCloseAdapter(&close);
++      device->wddm_adapter = 0;
++   }
++}
++
++static VkResult
++wddm_add_adapter(struct tu_instance *instance, D3DKMT_ADAPTERINFO *adapter)
++{
++   D3DKMT_ADAPTERREGISTRYINFO registry = {};
++   D3DKMT_QUERYADAPTERINFO query = {};
++   query.hAdapter = adapter->hAdapter;
++   query.Type = KMTQAITYPE_ADAPTERREGISTRYINFO;
++   query.pPrivateDriverData = &registry;
++   query.PrivateDriverDataSize = sizeof(registry);
++   if (D3DKMTQueryAdapterInfo(&query) < 0 ||
++       (!wcsstr(registry.AdapterString, L"Qualcomm") &&
++        !wcsstr(registry.AdapterString, L"Adreno")))
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   alignas(8) uint32_t data[1840 / 4] = {};
++   query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
++   query.pPrivateDriverData = data;
++   query.PrivateDriverDataSize = sizeof(data);
++   if (D3DKMTQueryAdapterInfo(&query) < 0)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   if (data[1] != 4 || data[2] != 49 || data[4] != 0x5002b2 ||
++       data[400 / 4] != 0x400000)
++      return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "Unsupported QCT interface %u.%u chip 0x%x",
++                       data[1], data[2], data[4]);
++
++   struct tu_physical_device *device = (struct tu_physical_device *)
++      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!device)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   device->instance = instance;
++   device->local_fd = -1;
++   device->master_fd = -1;
++   device->kgsl_dma_fd = -1;
++   device->dev_id.chip_id = 0x06090000;
++   device->dev_id.gpu_id = 690;
++   device->gmem_base = 0;
++   device->has_preemption = !debug_get_bool_option("TU_WDDM_DISABLE_PREEMPTION", false);
++   device->has_iova_align = true;
++   memcpy(device->device_luid, &adapter->AdapterLuid, VK_LUID_SIZE);
++   device->has_device_luid = true;
++   device->gmem_size = data[400 / 4];
++   device->uche_trap_base = 0x1fffffffff000ULL;
++   device->submitqueue_priority_count = 1;
++   device->has_cached_coherent_memory = true;
++   device->heap.size = tu_get_system_heap_size(device);
++   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
++   /* Offset 960 is zero on QCT 4.49. Keep the existing GSL window
++    * within the 48-bit process address space verified by wddm_probe. */
++   device->va_start = 1ULL << 32;
++   device->va_size = 1ULL << 36;
++   device->ubwc_config.highest_bank_bit = 16;
++   device->ubwc_config.bank_swizzle_levels = 0x6;
++   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
++   unsigned sync_type_count = 0;
++   if (debug_get_bool_option("TU_WDDM_EXTERNAL_SEMAPHORE", false))
++      device->sync_types[sync_type_count++] = &wddm_external_timeline_type;
++   device->sync_types[sync_type_count++] = &wddm_sync_type;
++   device->sync_types[sync_type_count++] = &vk_sync_dummy_type;
++   device->sync_types[sync_type_count] = NULL;
++   instance->knl = &wddm_knl;
++
++   VkResult result = tu_physical_device_init(device, instance);
++   if (result != VK_SUCCESS) {
++      vk_free(&instance->vk.alloc, device);
++      return result;
++   }
++   device->wddm_adapter = adapter->hAdapter;
++   adapter->hAdapter = 0;
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
++
++VkResult
++tu_knl_wddm_load(struct tu_instance *instance)
++{
++   D3DKMT_ENUMADAPTERS2 enumeration = {};
++   if (D3DKMTEnumAdapters2(&enumeration) < 0)
++      return VK_ERROR_INITIALIZATION_FAILED;
++   std::vector<D3DKMT_ADAPTERINFO> adapters(enumeration.NumAdapters);
++   enumeration.pAdapters = adapters.data();
++   if (D3DKMTEnumAdapters2(&enumeration) < 0)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkResult result = VK_SUCCESS;
++   for (UINT i = 0; i < enumeration.NumAdapters; i++) {
++      if (result == VK_SUCCESS) {
++         VkResult added = wddm_add_adapter(instance, &adapters[i]);
++         if (added != VK_SUCCESS && added != VK_ERROR_INCOMPATIBLE_DRIVER)
++            result = added;
++      }
++      if (adapters[i].hAdapter) {
++         D3DKMT_CLOSEADAPTER close = {};
++         close.hAdapter = adapters[i].hAdapter;
++         D3DKMTCloseAdapter(&close);
++      }
++   }
++   return result;
++}
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
@@ -3084,6 +4602,19 @@ diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
  
     bool has_trace_points = false;
     static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+diff --git a/src/freedreno/vulkan/tu_queue.h b/src/freedreno/vulkan/tu_queue.h
+--- a/src/freedreno/vulkan/tu_queue.h
++++ b/src/freedreno/vulkan/tu_queue.h
+@@ -26,6 +26,9 @@
+
+    enum tu_queue_type type;
+    uint32_t msm_queue_id;
++#ifdef TU_HAS_WDDM
++   struct wddm_sync *wddm_completion;
++#endif
+    uint32_t priority;
+
+    uint32_t sparse_queue_id;
 diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
 --- a/src/freedreno/vulkan/tu_shader.cc
 +++ b/src/freedreno/vulkan/tu_shader.cc
@@ -5023,3 +6554,129 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +
     vk_free(alloc, wsi);
  }
+diff --git a/src/vulkan/runtime/vk_sync.h b/src/vulkan/runtime/vk_sync.h
+--- a/src/vulkan/runtime/vk_sync.h
++++ b/src/vulkan/runtime/vk_sync.h
+@@ -127,6 +127,9 @@
+     * request which would cause that wait to unblock.
+     */
+    VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL  = (1 << 9),
++
++   /** Win32 handle callbacks support opaque handles only. */
++   VK_SYNC_FEATURE_WIN32_OPAQUE_ONLY    = (1 << 10),
+ };
+ 
+ struct vk_sync_signal;
+diff --git a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -553,7 +553,7 @@
+                                 uint32_t access,
+                                 const wchar_t *name)
+ {
+-   assert(sync->flags & VK_SYNC_IS_SHARED);
++   assert(sync->flags & VK_SYNC_IS_SHAREABLE);
+ 
+    return sync->type->set_win32_export_params(device, sync, security_attributes, access, name);
+ }
+diff --git a/src/vulkan/runtime/vk_semaphore.c b/src/vulkan/runtime/vk_semaphore.c
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -52,7 +52,8 @@
+ 
+    if (type->import_win32_handle) {
+       handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+-      if (type->features & VK_SYNC_FEATURE_TIMELINE)
++      if ((type->features & VK_SYNC_FEATURE_TIMELINE) &&
++          !(type->features & VK_SYNC_FEATURE_WIN32_OPAQUE_ONLY))
+          handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+    }
+ 
+@@ -73,7 +74,8 @@
+ 
+    if (type->export_win32_handle) {
+       handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+-      if (type->features & VK_SYNC_FEATURE_TIMELINE)
++      if ((type->features & VK_SYNC_FEATURE_TIMELINE) &&
++          !(type->features & VK_SYNC_FEATURE_WIN32_OPAQUE_ONLY))
+          handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_buffer.h b/src/freedreno/vulkan/tu_buffer.h
+--- a/src/freedreno/vulkan/tu_buffer.h
++++ b/src/freedreno/vulkan/tu_buffer.h
+@@ -21,6 +21,9 @@
+ struct tu_buffer
+ {
+    struct vk_buffer vk;
++#ifdef TU_HAS_WDDM
++   bool wddm_external;
++#endif
+ 
+    union {
+       struct {
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -8,6 +8,7 @@
+ #include "tu_device.h"
+ #include "tu_rmv.h"
+ #include "tu_suballoc.h"
++#include "util/u_debug.h"
+ 
+ uint32_t tu_cs_fail_sink[TU_CS_FAIL_SINK_SIZE];
+ 
+@@ -18,6 +19,17 @@
+ tu_sanitize_ib_size(uint32_t size)
+ {
+    return MIN2(size, 0x0fffff);
++}
++
++static uint32_t
++tu_cs_grow_limit(const struct tu_cs *cs, uint32_t size)
++{
++#ifdef TU_HAS_WDDM
++   if (cs->mode == TU_CS_MODE_GROW &&
++       debug_get_bool_option("TU_WDDM_SHORT_IB", false))
++      return MIN2(size, 0xfff0u);
++#endif
++   return tu_sanitize_ib_size(size);
+ }
+ 
+ /**
+@@ -35,7 +47,7 @@
+ 
+    cs->device = device;
+    cs->mode = mode;
+-   cs->next_bo_size = initial_size;
++   cs->next_bo_size = tu_cs_grow_limit(cs, initial_size);
+    cs->name = name;
+ }
+ 
+@@ -324,7 +336,7 @@
+       if (new_bos->bo_count) {
+          struct tu_bo *bo = new_bos->bos[new_bos->bo_count - 1];
+          cs->end = static_cast<uint32_t *>(bo->map) +
+-                   tu_sanitize_ib_size(bo->size / sizeof(uint32_t));
++                   tu_cs_grow_limit(cs, bo->size / sizeof(uint32_t));
+       } else {
+          cs->end = NULL;
+       }
+@@ -511,7 +523,7 @@
+       }
+ 
+       /* Double the size for the next bo. */
+-      new_size = tu_sanitize_ib_size(new_size << 1);
++      new_size = tu_cs_grow_limit(cs, new_size << 1);
+       if (cs->next_bo_size < new_size)
+          cs->next_bo_size = new_size;
+    }
+@@ -563,7 +575,7 @@
+       cs->read_only.bo_count = 1;
+ 
+       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
+-      cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
++      cs->end = cs->start + tu_cs_grow_limit(cs, cs->read_only.bos[0]->size /
+                                                 sizeof(uint32_t));
+    }
+ 

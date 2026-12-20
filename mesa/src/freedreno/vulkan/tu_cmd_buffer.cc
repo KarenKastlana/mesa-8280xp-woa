@@ -742,7 +742,8 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
       static int ccu_mode = -1, ccu_gmem_mode = -1;
       if (ccu_mode < 0) {
          const char *e = getenv("TU_CCU_CONCURRENT");
-         ccu_mode = (e && e[0]) ? atoi(e) : 2;
+         /* Mode 2 can corrupt sysmem background resolves on Adreno 690. */
+         ccu_mode = (e && e[0]) ? atoi(e) : 1;
          const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
          ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
       }

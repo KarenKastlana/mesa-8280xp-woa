@@ -64,6 +64,11 @@ struct tu_bo {
    void *gsl_handle_ptr;
    uint32_t gsl_handle;
 #endif
+#ifdef TU_HAS_WDDM
+   uint64_t wddm_reserved_va;
+   uint64_t wddm_reserved_size;
+   uint32_t wddm_shared_resource;
+#endif
 
    bool implicit_sync : 1;
    bool never_unmap : 1;
@@ -275,6 +280,16 @@ void tu_sparse_vma_finish(struct tu_device *device,
                           struct tu_sparse_vma *vma);
 
 VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
+#ifdef TU_HAS_WDDM
+VkResult tu_knl_wddm_load(struct tu_instance *instance);
+void tu_knl_wddm_physical_finish(struct tu_physical_device *device);
+VkResult tu_wddm_import_buffer(struct tu_device *dev, struct vk_object_base *base,
+                              HANDLE handle, uint64_t width, struct tu_bo **out);
+VKAPI_ATTR void VKAPI_CALL
+tu_wddm_GetBufferMemoryRequirements2(VkDevice device,
+                                    const VkBufferMemoryRequirementsInfo2 *info,
+                                    VkMemoryRequirements2 *requirements);
+#endif
 VkResult tu_knl_gsl_load(struct tu_instance *instance);
 
 struct _drmVersion;

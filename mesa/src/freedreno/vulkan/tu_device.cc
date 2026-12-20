@@ -8,6 +8,7 @@
  */
 
 #include "tu_device.h"
+#include "tu_buffer.h"
 
 #include "drm-uapi/drm_fourcc.h"
 #include "git_sha1.h"
@@ -223,6 +224,10 @@ static void
 get_device_extensions(const struct tu_physical_device *device,
                       struct vk_device_extension_table *ext)
 {
+   bool enable_external_fd = true;
+#ifdef TU_HAS_WDDM
+   enable_external_fd = !debug_get_bool_option("TU_WDDM_WIN32_ONLY", false);
+#endif
    bool has_gralloc = vk_android_get_ugralloc() != NULL;
    /* device->has_raytracing contains the value of the SW fuse. If the
     * device doesn't have a fuse (i.e. a740), we have to ignore it because
@@ -254,11 +259,19 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
       .KHR_external_fence = true,
-      .KHR_external_fence_fd = true,
+      .KHR_external_fence_fd = enable_external_fd,
       .KHR_external_memory = true,
-      .KHR_external_memory_fd = true,
+#ifdef TU_HAS_WDDM
+      .KHR_external_memory_win32 =
+         debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false),
+#endif
+      .KHR_external_memory_fd = enable_external_fd,
       .KHR_external_semaphore = true,
-      .KHR_external_semaphore_fd = true,
+      .KHR_external_semaphore_fd = enable_external_fd,
+#ifdef TU_HAS_WDDM
+      .KHR_external_semaphore_win32 =
+         debug_get_bool_option("TU_WDDM_EXTERNAL_SEMAPHORE", false),
+#endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
       .KHR_get_memory_requirements2 = true,
@@ -1884,7 +1897,15 @@ tu_physical_device_init(struct tu_physical_device *device,
     * types are HOST_VISIBLE. However, certain apps may unconditionally
     * expect us having non-HOST_VISIBLE memory.
     */
-   if (instance->drirc.misc.expose_device_local_only_memory_type) {
+   bool external_memory = false;
+#ifdef TU_HAS_WDDM
+   external_memory = debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false);
+#endif
+   if (instance->drirc.misc.expose_device_local_only_memory_type || external_memory) {
+#ifdef TU_HAS_WDDM
+      if (external_memory)
+         device->wddm_external_memory_types = 1u << device->memory.type_count;
+#endif
       device->memory.types[device->memory.type_count] =
          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
       device->memory.type_count++;
@@ -1993,6 +2014,9 @@ tu_physical_device_finish(struct tu_physical_device *device)
 {
 #ifdef TU_USE_WSI_PLATFORM
    tu_wsi_finish(device);
+#endif
+#ifdef TU_HAS_WDDM
+   tu_knl_wddm_physical_finish(device);
 #endif
 
    if (device->local_fd != -1)
@@ -3796,7 +3820,11 @@ tu_AllocateMemory(VkDevice _device,
    if (mem == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer) {
+   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer
+#ifdef TU_HAS_WDDM
+       && !(mem->vk.import_handle_type & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+#endif
+       ) {
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
       /* Apparently, this is allowed */
       *pMem = VK_NULL_HANDLE;
@@ -3824,6 +3852,29 @@ tu_AllocateMemory(VkDevice _device,
                            BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
    uint64_t alignment = align_info ? align_info->alignment : 0;
 
+#ifdef TU_HAS_WDDM
+   const VkImportMemoryWin32HandleInfoKHR *win32_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
+   if (win32_info && win32_info->handleType) {
+      const VkMemoryDedicatedAllocateInfo *dedicated =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+      struct tu_buffer *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : NULL;
+      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
+          win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
+          !win32_info->handle || win32_info->name || !buffer || !buffer->wddm_external ||
+          mem->vk.export_handle_types || (flags_info && flags_info->flags) ||
+          pAllocateInfo->memoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
+          !(device->physical_device->wddm_external_memory_types &
+            (1u << pAllocateInfo->memoryTypeIndex))) {
+         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      } else {
+         result = tu_wddm_import_buffer(device, &mem->vk.base, win32_info->handle,
+                                       buffer->vk.size, &mem->bo);
+         if (result == VK_SUCCESS)
+            mem->size = mem->vk.size = mem->bo->size;
+      }
+   } else
+#endif
    if (fd_info && fd_info->handleType) {
       assert(fd_info->handleType ==
                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
@@ -3889,8 +3940,8 @@ tu_AllocateMemory(VkDevice _device,
    }
 
    if (result == VK_SUCCESS && !mem->lazy) {
-      result = tu_add_to_heap(device, mem->bo);
       mem->iova = mem->bo->iova;
+      result = tu_add_to_heap(device, mem->bo);
    }
 
    if (result != VK_SUCCESS) {

@@ -31,3 +31,37 @@ The project credits [strongtz/mesa](https://github.com/strongtz/mesa) and [happy
 | `85358ed54db` | IR3 shader disk caching on Windows |
 | `c00f23de340` | Batching aligned buffer copies |
 | `aee36f88326` | Presentation timing mutex initialization |
+
+## Experimental WDDM backend
+
+The [SC8280XP backend](../mesa/src/freedreno/vulkan/tu_knl_wddm.cc) and
+[standalone probe](../scripts/wddm_probe.cpp) adapt the context, allocation,
+synchronization and submission code from
+[strongtz/mesa at 16f87fb](https://github.com/strongtz/mesa/blob/16f87fbcc8e1aced8b2778e4df639762974f9e34/src/freedreno/vulkan/tu_knl_wddm.cc).
+The backend uses D3DKMT directly and retains this project's Win32 presentation path.
+
+The initial target is Adreno 690 with Qualcomm driver 30.0.4375.5500.
+The adapter check requires QCT 4.49, private identifier `0x5002b2` and
+4 MiB GMEM. Mesa uses chip ID `0x06090000`. The X Elite address-width
+field at byte 960 reads zero here. The probe reported 48 bits per process
+through D3D12. The backend restricts allocations to a 64 GiB window starting
+at 4 GiB. Other driver versions need independent validation.
+
+Build the probe from an ARM64 Visual Studio developer prompt.
+
+```bat
+cl /EHsc /std:c++17 scripts\wddm_probe.cpp /link gdi32.lib dxgi.lib d3d12.lib
+wddm_probe.exe
+wddm_probe.exe --memory
+wddm_probe.exe --submit
+```
+
+The default mode queries the adapter. The memory test creates a context
+and verifies CPU readback of a 64 KiB allocation. The submission test also
+checks a GPU-written marker and a monitored fence. Only run the latter
+two on a test system with the matching driver. Save open work first.
+
+Local ARM64, ARM64EC and x64 tests loaded the same experimental ARM64X ICD,
+checked 256 compute results and read back a 256 by 256 triangle. The hidden
+window swapchain test checked successful presentation calls. Visible output,
+games, long runs and Vulkan conformance remain unverified.
