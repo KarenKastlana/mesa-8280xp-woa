@@ -363,22 +363,22 @@ tu_a690_clean_color_cache(const struct tu_cmd_buffer *cmd_buffer)
 
    /* Keep the targeted per-draw color clean confirmed on A690. */
    static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
-#ifdef TU_HAS_WDDM
-   if (enabled && cmd_buffer->device->wddm) {
-      /* Only force a color clean for subpasses with a color attachment.
-       * This also covers legacy and dynamic rendering inheritance.
-       */
-      const auto subpass = cmd_buffer->state.subpass;
-      if (cmd_buffer->state.pass && subpass) {
-         for (unsigned i = 0; i < subpass->color_count; i++) {
-            if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
-               return true;
-         }
-      }
+   if (!enabled)
       return false;
+
+   /* Only force a color clean for subpasses with a color attachment.
+    * This also covers legacy and dynamic rendering inheritance.
+    */
+   const auto subpass = cmd_buffer->state.subpass;
+   if (!cmd_buffer->state.pass || !subpass)
+      return false;
+
+   for (unsigned i = 0; i < subpass->color_count; i++) {
+      if (subpass->color_attachments[i].attachment != VK_ATTACHMENT_UNUSED)
+         return true;
    }
-#endif
-   return enabled;
+
+   return false;
 }
 
 template <chip CHIP>
@@ -390,13 +390,8 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
    cache->flush_bits = 0;
 
-#ifdef TU_HAS_WDDM
-   const bool allow_forced_clean = !cmd_buffer->device->wddm ||
-                                    cache == &cmd_buffer->state.renderpass_cache;
-#else
-   const bool allow_forced_clean = true;
-#endif
-   if (allow_forced_clean && tu_a690_clean_color_cache<CHIP>(cmd_buffer))
+   if (cache == &cmd_buffer->state.renderpass_cache &&
+       tu_a690_clean_color_cache<CHIP>(cmd_buffer))
       flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
 
    if (TU_DEBUG(FLUSHALL))
