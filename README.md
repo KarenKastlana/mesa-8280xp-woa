@@ -1,6 +1,6 @@
 # Mesa Turnip for Snapdragon 8cx Gen 3
 
-[Download the Windows on Arm release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
+[Download GSL release (Latest)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220-r2) · [WDDM Pre-release (`wddm` branch)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
 
 **If a game asks for Vulkan 1.3 or an emulator shows broken graphics, try Turnip.** This project brings Mesa’s Vulkan driver to Windows 11 on Arm laptops with the Snapdragon 8cx Gen 3 (SC8280XP) and Adreno 690.
 
@@ -20,11 +20,13 @@ On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the o
 
 **Example · Eden emulator** — In an earlier ARM64 test of *Super Mario Odyssey* 1.3.0, the game reached **60 FPS** with correct colors and no visible screen corruption. Two experimental settings had caused startup crashes and swapped red and blue. We left both off by default. For Eden, choose **Vulkan** and use the **standard** launcher, not Turbo.
 
-The December 20 release uses GSL and fixes intermittent checkerboard artifacts observed in MuMu on Adreno 690. The fix is on by default, with no extra Turnip tuning variables.
+The **December 20 r2** GSL release fixes intermittent checkerboard artifacts observed in MuMu on Adreno 690 (`TU_A690_DRAW_SYNC`, on by default) while scoping the forced color cache clean strictly to color render passes with active color attachments — recovering **+5.76% FPS** in back-to-back 3DMark Steel Nomad Light runs (`6.953` → `7.354 FPS`) with no extra Turnip tuning variables.
+
+An **experimental direct WDDM backend** (Qualcomm QCT 4.49, `-Backend wddm`) is also available on the [`wddm` branch](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) and as a [Pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220). It includes the same scoped A690 draw sync fix, multithreaded BO retirement fix, and opt-in Win32 external timeline semaphore / direct shared D3D12 2D `ROW_MAJOR` texture import (`TU_WDDM_EXTERNAL_SEMAPHORE=1`, `TU_WDDM_EXTERNAL_MEMORY=1`).
 
 ## Try it with one application
 
-1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261220.zip` from the [release assets](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) and extract the entire archive.
+1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261220-r2.zip` (GSL Latest) or `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261220.zip` (WDDM Pre-release) from [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) and extract the entire archive.
 2. Close the application. Drag its executable onto `turnip\vulkan\run-with-turnip.cmd`.
 3. Check the Vulkan device name in the application. On the test machine, it reads **Turnip Adreno (TM) 690** with **Vulkan 1.3.363**.
 
@@ -51,7 +53,7 @@ Run `Install-Turnip.bat` and approve the administrator prompt. The installer cop
 
 ## What we verified
 
-On a HUAWEI MateBook E Go with the 8cx Gen 3, ARM64, ARM64EC and x64 clients each completed Vulkan compute and rendering workloads using the December 20 GSL build. The same DLL scored **1,002 points** in 3DMark Steel Nomad Light Vulkan in one local run.
+On a HUAWEI MateBook E Go with the 8cx Gen 3, ARM64, ARM64EC and x64 clients each completed Vulkan compute and rendering workloads using both the **December 20 r2 GSL** build and the **December 20 WDDM** pre-release. In back-to-back 3DMark Steel Nomad Light Vulkan runs (`TU_A690_DRAW_SYNC` default ON), GSL r2 averaged **7.354 FPS** (+5.76% over the initial December 20 GSL build at 6.953 FPS / 1,002 points), and WDDM completed cleanly at **6.97–7.29 FPS** with 30/30 ARM64/ARM64EC/x64 external sync/memory and direct shared 2D texture tests passing.
 
 A separate local suite build scored **1,082 points (8.02 FPS)** in 3DMark Steel Nomad Light Vulkan on the same machine. The two binaries differ. The [validation record](docs/EVIDENCE_INDEX.md) identifies the build used for each result.
 
