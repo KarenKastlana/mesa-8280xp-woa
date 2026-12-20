@@ -375,7 +375,16 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
    cache->flush_bits = 0;
 
-   if (tu_a690_clean_color_cache<CHIP>(cmd_buffer))
+   bool force_color_clean = tu_a690_clean_color_cache<CHIP>(cmd_buffer);
+#ifdef TU_HAS_WDDM
+   /* QCT 4.49 can hang on the extra color flushes outside render passes.
+    * Keep the per-draw workaround in draw_cs and honor the normal cache
+    * dependencies on the other command streams.
+    */
+   if (cmd_buffer->device->wddm && cache != &cmd_buffer->state.renderpass_cache)
+      force_color_clean = false;
+#endif
+   if (force_color_clean)
       flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
 
    if (TU_DEBUG(FLUSHALL))
