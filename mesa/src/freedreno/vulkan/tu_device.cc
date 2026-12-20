@@ -132,8 +132,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
       const char *t128 = getenv("TU_FORCE_THREAD128");
       const char *csdim = getenv("TU_CS_DIM_AUTO");
       bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
-      bool t128_on = !t128 || !t128[0] || atoi(t128) != 0;
-      bool csdim_on = !csdim || !csdim[0] || atoi(csdim) != 0;
+      bool t128_on = t128 && t128[0] && atoi(t128) != 0;
+      bool csdim_on = csdim && csdim[0] && atoi(csdim) != 0;
       uint32_t tune_bits =
          (device->dev_info.props.has_early_preamble ? 1u : 0u) |
          (ep_ps_on ? 2u : 0u) |
@@ -1351,8 +1351,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
       pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
    props->strictLines = !pdevice->info->props.is_a702;
    props->standardSampleLocations = true;
-   props->optimalBufferCopyOffsetAlignment = 128;
-   props->optimalBufferCopyRowPitchAlignment = 128;
+   props->optimalBufferCopyOffsetAlignment = 64;
+   props->optimalBufferCopyRowPitchAlignment = 64;
    props->nonCoherentAtomSize = 64;
 
    props->apiVersion =
@@ -1784,7 +1784,7 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 8: {
       device->dev_info = info;
       if (device->dev_id.gpu_id == 690) {
-         if (debug_get_bool_option("TU_A690_NATIVE_REGS", true)) {
+         if (debug_get_bool_option("TU_A690_NATIVE_REGS", false)) {
             for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
                if (!device->dev_info.magic_raw[i].reg)
                   break;
@@ -1820,9 +1820,9 @@ tu_physical_device_init(struct tu_physical_device *device,
          if (debug_get_bool_option("TU_EARLY_PREAMBLE", false) ||
              debug_get_bool_option("TU_EARLY_PREAMBLE_PS", false))
             device->dev_info.props.has_early_preamble = true;
-         if (debug_get_bool_option("TU_DS_UBWC", true))
+         if (debug_get_bool_option("TU_DS_UBWC", false))
             device->dev_info.props.broken_ds_ubwc_quirk = false;
-         if (debug_get_bool_option("TU_FIBERS_4X", true))
+         if (debug_get_bool_option("TU_FIBERS_4X", false))
             device->dev_info.fibers_per_sp = 128 * 4 * 16;
       }
       device->info = &device->dev_info;
@@ -3145,7 +3145,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
     * is set, we pre-allocate a large VSC space so that performance testing can
     * get real data for GMEM without having to loop frames too many times.
     */
-   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", true)) {
+   if (TU_DEBUG(GMEM_WARMUP) || debug_get_bool_option("TU_VSC_LARGE", false)) {
       device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
       device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
    } else {

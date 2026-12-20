@@ -4,7 +4,7 @@
 
 ## Try one application
 
-Extract the [release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216). From the directory containing `Install-Turnip.bat`, run the following in PowerShell, replacing the example path with the executable you want to launch.
+Extract the [release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220). From the directory containing `Install-Turnip.bat`, run the following in PowerShell, replacing the example path with the executable you want to launch.
 
 ```powershell
 .\turnip\vulkan\run-with-turnip.cmd "C:\Apps\Viewer\Viewer.exe"

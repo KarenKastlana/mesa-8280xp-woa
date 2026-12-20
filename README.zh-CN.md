@@ -1,6 +1,6 @@
 # 给骁龙 8cx Gen 3 用的 Mesa Turnip 显卡驱动
 
-[下载 Windows ARM64 版](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261216) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
+[下载 Windows ARM64 版](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
 
 **游戏提示需要 Vulkan 1.3，或者模拟器能打开却花屏、偏色？可以试试 Turnip。** 这个项目适用于搭载骁龙 8cx Gen 3（SC8280XP、Adreno 690）的 Windows 11 ARM 电脑。
 
@@ -22,11 +22,11 @@
 
 **举个例子，Eden 模拟器里的《超级马力欧 奥德赛》**。此前在 ARM64 版 Eden 上测试游戏 1.3.0 时，画面没有花屏，颜色正常，帧率仍能达到 **60 FPS**。我们排查过启动闪退、红蓝颜色颠倒的问题，最后把引发这些问题的两项实验优化默认关闭了。玩这款游戏时，建议在 Eden 里选 **Vulkan**，用**标准模式**启动，别开 Turbo。
 
-A6xx 的系统内存渲染默认使用 `TU_CCU_CONCURRENT=1`，用于修复 MuMu 中报告的间歇性棋盘格花屏。加载界面可能比实验性的模式 2 慢。日常使用请保持 `TU_CCU_CONCURRENT_GMEM` 未设置。将任一变量设为 `0` 会让对应路径保留 Mesa 原有的寄存器值。
-
 ## 先试一个应用
 
-1. 下载发布页 Assets 中的 `mesa-turnip-26.3.1-8280xp-arm64x-20261216.zip`，完整解压。
+12 月 20 日发布的是 GSL 版，修复了 Adreno 690 上 MuMu 偶发的棋盘格花屏。修复默认开启，无需添加 Turnip 调校环境变量。
+
+1. 下载发布页 Assets 中的 `mesa-turnip-26.3.1-8280xp-arm64x-20261220.zip`，完整解压。
 2. 退出要测试的程序，把它的 **EXE 文件**拖到 `turnip\vulkan\run-with-turnip.cmd` 上。
 3. 在程序的 Vulkan 设备信息中查看 GPU 名称。测试机显示 **Turnip Adreno (TM) 690**，Vulkan 版本为 **1.3.363**。
 
@@ -53,13 +53,13 @@ A6xx 的系统内存渲染默认使用 `TU_CCU_CONCURRENT=1`，用于修复 MuMu
 
 ## 在 8cx Gen 3 上的验证
 
-我们从 2026 年 12 月 16 日的 GitHub 发布包中解压驱动，用 ARM64、ARM64EC 和 x64 三种程序分别完成了 Vulkan 计算与渲染测试。
+12 月 20 日的 GSL 构建通过了 ARM64、ARM64EC 和 x64 的 Vulkan 计算与渲染测试。同一 DLL 在一次本地 3DMark Steel Nomad Light Vulkan 测试中跑出 **1,002 分**。
 
 测试机是搭载 8cx Gen 3 的华为 MateBook E Go。这台电脑上的本地综合套件还完成了 3DMark Steel Nomad Light Vulkan 测试，成绩为 **1,082 分，8.02 FPS**。这次使用的 DLL 与 GitHub 发布包不同。[验证记录](docs/EVIDENCE_INDEX.md)列出了两个版本的区别。
 
 ## 源码与贡献
 
-[补丁](patches/mesa-26.3.1-8280xp-woa.patch)和 [mesa/](mesa/) 覆盖目录提供相同的 59 个文件变更。自行编译时，从 Mesa 26.3.1 原始源码开始，选择一种方式应用改动即可。
+[补丁](patches/mesa-26.3.1-8280xp-woa.patch)和 [mesa/](mesa/) 覆盖目录提供相同的源码改动。自行编译时，从 Mesa 26.3.1 原始源码开始，选择一种方式应用改动即可。
 
 项目作者 **KarenKastlana**，共同作者 **Gemini**。**GPT（OpenAI Codex）** 参与 ARM64EC 入口表修复、构建自动化和 Vulkan 验证。
 

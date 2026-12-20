@@ -355,6 +355,18 @@ tu_emit_rt_workaround(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 }
 
 template <chip CHIP>
+static bool
+tu_a690_clean_color_cache(const struct tu_cmd_buffer *cmd_buffer)
+{
+   if (CHIP != A6XX || cmd_buffer->device->physical_device->dev_id.gpu_id != 690)
+      return false;
+
+   /* Keep the targeted per-draw color clean confirmed on A690. */
+   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
+   return enabled;
+}
+
+template <chip CHIP>
 static void
 tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
                  struct tu_cs *cs,
@@ -362,6 +374,9 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
 {
    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
    cache->flush_bits = 0;
+
+   if (tu_a690_clean_color_cache<CHIP>(cmd_buffer))
+      flushes |= TU_CMD_FLAG_CCU_CLEAN_COLOR;
 
    if (TU_DEBUG(FLUSHALL))
       flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
@@ -629,7 +644,8 @@ void
 tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
 {
    if (!cmd_buffer->state.renderpass_cache.flush_bits &&
-       likely(!tu_env.debug))
+       likely(!tu_env.debug) &&
+       !tu_a690_clean_color_cache<CHIP>(cmd_buffer))
       return;
 
    struct tu_cs *cs = &cmd_buffer->draw_cs;
@@ -741,10 +757,14 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
       );
       static int ccu_mode = -1, ccu_gmem_mode = -1;
       if (ccu_mode < 0) {
-         const char *e = getenv("TU_CCU_CONCURRENT");
-         /* Mode 2 can corrupt sysmem background resolves on Adreno 690. */
-         ccu_mode = (e && e[0]) ? atoi(e) : 1;
-         const char *eg = getenv("TU_CCU_CONCURRENT_GMEM");
+         /* Upstream Turnip never enables concurrent resolve on A6XX: the
+          * 2-bit enum is not used by the Linux driver and mode 2/1 corrupts
+          * sysmem render targets on A690/GSL.  Keep upstream mode 0 by
+          * default; the legacy TU_CCU_CONCURRENT* names are deliberately
+          * ignored so a stale user environment cannot re-enable it. */
+         const char *e = getenv("TU_CCU_EXPERIMENTAL");
+         ccu_mode = (e && e[0]) ? atoi(e) : 0;
+         const char *eg = getenv("TU_CCU_EXPERIMENTAL_GMEM");
          ccu_gmem_mode = (eg && eg[0]) ? atoi(eg) : 0;
       }
       int m = gmem ? ccu_gmem_mode : ccu_mode;
@@ -2373,7 +2393,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
          tu_cond_exec_end(cs);
       }
       if (CHIP == A6XX && dev->physical_device->dev_id.gpu_id == 690 &&
-          debug_get_bool_option("TU_A690_RB_8E09", true)) {
+          debug_get_bool_option("TU_A690_RB_8E09", false)) {
          tu_cs_emit_write_reg(cs, 0x8e09, 0x00000004u);
          tu_cs_emit_write_reg(cs, 0x0e11, 0x00000000u);
       }
@@ -7678,13 +7698,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
                     const struct tu_subpass *subpass,
                     const struct tu_subpass *new_subpass)
 {
+   /* LRZ state depends on tu_subpass::input_attachments_written */
+   cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+
    /* If custom resolve writes depth LRZ shouldn't be used for it. */
    if (new_subpass->custom_resolve) {
-      if (new_subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
+      if (new_subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
          tu_lrz_disable_during_renderpass<CHIP>(cmd, "Custom resolve writes depth");
-      } else {
-         cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
-      }
       return;
    }
 
@@ -7695,7 +7715,7 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
     */
    static int keep_lrz_subpass = -1;
    if (keep_lrz_subpass < 0)
-      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", true) ? 1 : 0;
+      keep_lrz_subpass = debug_get_bool_option("TU_KEEP_LRZ_SUBPASS", false) ? 1 : 0;
 
    if (keep_lrz_subpass == 1 &&
        cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
@@ -8318,8 +8338,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
    uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
    if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
       return false;
-   unsigned depth_idx =
-      (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + 1;
+   unsigned depth_idx = (depth_att == MESA_VK_ATTACHMENT_NO_INDEX) ? 0 : depth_att + TU_DYN_INPUT_ATT_OFFSET;
    return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
 }
 
@@ -9915,7 +9934,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    static int dedup_compute_marker = -1;
    if (dedup_compute_marker < 0) {
       const char *e = getenv("TU_DEDUP_COMPUTE_MARKER");
-      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+      dedup_compute_marker = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
    }
    if (!dedup_compute_marker || !cmd->state.in_compute_mode) {
       tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
@@ -10042,7 +10061,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       static int cs_dim_auto = -1;
       if (cs_dim_auto < 0) {
          const char *e = getenv("TU_CS_DIM_AUTO");
-         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 1;
+         cs_dim_auto = (e && e[0]) ? (atoi(e) != 0 ? 1 : 0) : 0;
       }
       uint32_t kdim = 3;
       if (cs_dim_auto) {

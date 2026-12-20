@@ -2,8 +2,7 @@
 
 This procedure builds the Vulkan driver. The release packager reuses existing Zink binaries.
 
-Use an unmodified Mesa 26.3.1 release tarball. The 63 files in `mesa/`
-are an overlay. Either copy that tree over the extracted sources **or**
+Use an unmodified Mesa 26.3.1 release tarball. The files in `mesa/` are an overlay. Either copy that tree over the extracted sources **or**
 apply the complete LF patch below. It includes the GSL Meson options.
 
 Run these commands in one PowerShell session from the repository root. Adjust paths to your installation.

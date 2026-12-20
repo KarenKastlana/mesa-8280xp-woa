@@ -18,6 +18,10 @@ The generated entry tables use weak symbols for optional functions. With the obs
 
 When updating Mesa or LLVM, review the generated table format, decorated names and GPU generation template values. Validate instance creation and actual GPU work from all three client architectures. The [recorded results](EVIDENCE_INDEX.md) give a baseline.
 
+## Adreno 690 rendering defaults
+
+The December 20 GSL build defaults to CCU concurrent resolve mode 0 and enables color-cache cleaning at draw flush points on Adreno 690. The two settings address separate parts of the rendering path. The GSL changes also wait on the most recent submission when the staging command ring wraps. DeepSeek prepared the compatibility baseline and identified the targeted CCU clean. GPT integrated it with the project's ARM64X entry-table fix and validated all three client architectures.
+
 ## Adapted changes
 
 The project credits [strongtz/mesa](https://github.com/strongtz/mesa) and [happyme531/mesa-turnip-windows](https://github.com/happyme531/mesa-turnip-windows) for changes incorporated into this port. The original project notes recorded these abbreviated revision IDs.
