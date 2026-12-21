@@ -936,7 +936,7 @@ template <chip CHIP>
 void
 tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
+   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
       tu_lrz_tiling_begin<CHIP>(cmd, cs);
       return;
    }
@@ -971,7 +971,7 @@ template <chip CHIP>
 void
 tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
+   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
       tu_lrz_tiling_end<CHIP>(cmd, cs);
       return;
    }
