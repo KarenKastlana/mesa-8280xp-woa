@@ -1,6 +1,6 @@
 # 给骁龙 8cx Gen 3 用的 Mesa Turnip 显卡驱动
 
-[下载 GSL 正式版（Latest）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220-r2) · [WDDM 实验预发行版（`wddm` 分支）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
+[下载 GSL 正式版（Latest）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) · [WDDM 实验预发行版（`wddm` 分支）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
 
 **游戏提示需要 Vulkan 1.3，或者模拟器能打开却花屏、偏色？可以试试 Turnip。** 这个项目适用于搭载骁龙 8cx Gen 3（SC8280XP、Adreno 690）的 Windows 11 ARM 电脑。
 
@@ -27,7 +27,11 @@
 - **12 月 20 日 r2 正式版（GSL）**：保留 Adreno 690 上修复 MuMu 偶发棋盘格花屏的 `TU_A690_DRAW_SYNC`（默认开启，无需额外环境变量），并将强制颜色缓存清理精确限定在包含有效颜色附件的 Render Pass 内，同机 3DMark Steel Nomad Light 帧率较 12 月 20 日初版提升 **+5.76%**（`6.953` → `7.354 FPS`）。
 - **12 月 20 日实验预发行版（WDDM）**：基于 [`wddm` 分支](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm)（高通 QCT 4.49 直连，`-Backend wddm`）构建，包含同样的精准颜色缓存清理、多线程 BO 回收修复，以及按需开启的 Win32 外部时间线信号量与零中转直连共享 D3D12 2D 纹理导入（`TU_WDDM_EXTERNAL_SEMAPHORE=1`、`TU_WDDM_EXTERNAL_MEMORY=1`）。部分游戏/模拟器中 WDDM 的帧率表现可能优于 GSL，欢迎按需对比测试。
 
-1. 前往 [Releases 页面](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) 下载 `mesa-turnip-26.3.1-8280xp-arm64x-20261220-r2.zip`（GSL 正式版）或 `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261220.zip`（WDDM 实验版），完整解压。
+**12 月 21 日 GSL 与 WDDM 版本**修复 Adreno 690 挂起问题，在该 GPU 上关闭 LRZ 快速清除、方向跟踪和 sysmem LRZ 反馈，保留 GMEM 与 binning LRZ 反馈、UBWC 和着色器缓存，并在 CCU 维护前和计算分派后加入等待。来自 Akisaira 的 gaokun3-dev/mesa 修复初始化 `dynamic_offset_loc`、限制并填充常量加载范围，并为未定义的 ir3 phi 源写入对应类型的零值。
+
+MuMu 在未设置任何 `TU_*` 环境变量的实测中通过了鲁大师测试，安兔兔 v12.0.4 获得 **总分 1,204,618**、**GPU 197,546**、**UX 242,887**。
+
+1. 前往 [Releases 页面](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) 下载 `mesa-turnip-26.3.1-8280xp-arm64x-20261221.zip`（GSL 正式版）或 `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261221.zip`（WDDM 实验版），完整解压。
 2. 退出要测试的程序，把它的 **EXE 文件**拖到 `turnip\vulkan\run-with-turnip.cmd` 上。
 3. 在程序的 Vulkan 设备信息中查看 GPU 名称。测试机显示 **Turnip Adreno (TM) 690**，Vulkan 版本为 **1.3.363**。
 

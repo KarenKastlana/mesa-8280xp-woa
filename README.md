@@ -1,6 +1,6 @@
 # Mesa Turnip for Snapdragon 8cx Gen 3
 
-[Download GSL release (Latest)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220-r2) · [WDDM Pre-release (`wddm` branch)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
+[Download GSL release (Latest)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) · [WDDM Pre-release (`wddm` branch)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
 
 **If a game asks for Vulkan 1.3 or an emulator shows broken graphics, try Turnip.** This project brings Mesa’s Vulkan driver to Windows 11 on Arm laptops with the Snapdragon 8cx Gen 3 (SC8280XP) and Adreno 690.
 
@@ -22,11 +22,15 @@ On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the o
 
 The **December 20 r2** GSL release fixes intermittent checkerboard artifacts observed in MuMu on Adreno 690 (`TU_A690_DRAW_SYNC`, on by default) while scoping the forced color cache clean strictly to color render passes with active color attachments — recovering **+5.76% FPS** in back-to-back 3DMark Steel Nomad Light runs (`6.953` → `7.354 FPS`) with no extra Turnip tuning variables.
 
-An **experimental direct WDDM backend** (Qualcomm QCT 4.49, `-Backend wddm`) is also available on the [`wddm` branch](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) and as a [Pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220). It includes the same scoped A690 draw sync fix, multithreaded BO retirement fix, and opt-in Win32 external timeline semaphore / direct shared D3D12 2D `ROW_MAJOR` texture import (`TU_WDDM_EXTERNAL_SEMAPHORE=1`, `TU_WDDM_EXTERNAL_MEMORY=1`).
+An **experimental direct WDDM backend** (Qualcomm QCT 4.49, `-Backend wddm`) is also available on the [`wddm` branch](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) and as a [Pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221). It includes the same scoped A690 draw sync fix, multithreaded BO retirement fix, and opt-in Win32 external timeline semaphore / direct shared D3D12 2D `ROW_MAJOR` texture import (`TU_WDDM_EXTERNAL_SEMAPHORE=1`, `TU_WDDM_EXTERNAL_MEMORY=1`).
+
+The **December 21 GSL and WDDM builds** address an Adreno 690 GPU hang by disabling LRZ fast clear, direction tracking and sysmem LRZ feedback on that GPU while retaining GMEM and binning LRZ feedback, UBWC and the shader cache. They add A690 waits before CCU maintenance and after compute dispatch. Akisaira’s gaokun3-dev/mesa fixes initialize `dynamic_offset_loc`, clamp and pad constant loads, and supply typed zero values for undefined ir3 phi sources.
+
+In the verified MuMu run with zero `TU_*` environment variables, AnTuTu v12.0.4 scored **1,204,618 total**, **197,546 GPU** and **242,887 UX**. Master Lu also passed.
 
 ## Try it with one application
 
-1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261220-r2.zip` (GSL Latest) or `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261220.zip` (WDDM Pre-release) from [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) and extract the entire archive.
+1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261221.zip` (GSL Latest) or `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261221.zip` (WDDM Pre-release) from [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) and extract the entire archive.
 2. Close the application. Drag its executable onto `turnip\vulkan\run-with-turnip.cmd`.
 3. Check the Vulkan device name in the application. On the test machine, it reads **Turnip Adreno (TM) 690** with **Vulkan 1.3.363**.
 
