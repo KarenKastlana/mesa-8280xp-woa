@@ -237,6 +237,24 @@ tu6_disable_lrz_via_depth_view(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
 }
 
+static bool
+tu_lrz_fast_clear_enabled(const struct tu_device *device)
+{
+   if (TU_DEBUG(NOLRZFC))
+      return false;
+   if (device->physical_device->dev_id.gpu_id == 690) {
+      /* Hardware LRZ fast clear (FD_LRZ_CLEAR) causes GPU hangs on
+       * Adreno 690 in multi-layer/16-bit depth workloads (e.g. MuMu
+       * AnTuTu 3D & com.tencent.uc). Keep normal LRZ enabled and fall
+       * back to standard LRZ buffer clears by default.
+       */
+      static const bool a690_lrz_fc =
+         debug_get_bool_option("TU_A690_LRZ_FC", false);
+      return a690_lrz_fc;
+   }
+   return true;
+}
+
 static void
 tu_lrz_init_state(struct tu_cmd_buffer *cmd,
                   const struct tu_render_pass_attachment *att,
@@ -285,11 +303,12 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
    cmd->state.lrz.color_written_with_z_test = cmd->state.resuming;
    cmd->state.lrz.has_lrz_write_with_skipped_color_writes = false;
    cmd->state.lrz.prev_direction = TU_LRZ_UNKNOWN;
-   /* Be optimistic and unconditionally enable fast-clear in
+   /* Be optimistic about fast-clear in
     * secondary cmdbufs and when reusing previous LRZ state.
     */
    cmd->state.lrz.fast_clear =
-      view->image->lrz_layout.lrz_fc_size > 0 && !TU_DEBUG(NOLRZFC);
+      view->image->lrz_layout.lrz_fc_size > 0 &&
+      tu_lrz_fast_clear_enabled(cmd->device);
 
    cmd->state.lrz.gpu_dir_tracking = has_gpu_tracking;
    cmd->state.lrz.reuse_previous_state = !clears_depth;
@@ -1075,7 +1094,7 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
 
    bool fast_clear = image->lrz_layout.lrz_fc_size &&
                      tu_lrzfc_depth_supported<CHIP>(pDepthStencil->depth) &&
-                     !TU_DEBUG(NOLRZFC);
+                     tu_lrz_fast_clear_enabled(cmd->device);
 
    tu6_emit_lrz_buffer<CHIP>(&cmd->cs, image);
 
