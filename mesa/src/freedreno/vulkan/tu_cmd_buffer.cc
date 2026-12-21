@@ -402,6 +402,17 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
                  TU_CMD_FLAG_WAIT_FOR_IDLE |
                  TU_CMD_FLAG_WAIT_FOR_ME;
 
+   /* A690 needs prior work to be idle before CCU maintenance. The wait
+    * below still orders the cache events against subsequent work.
+    */
+   if (CHIP == A6XX && cmd_buffer->device->physical_device->dev_id.gpu_id == 690 &&
+       (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) &&
+       (flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
+                   TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
+                   TU_CMD_FLAG_CCU_CLEAN_DEPTH |
+                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)))
+      tu_cs_emit_wfi(cs);
+
    /* Experiments show that invalidating CCU while it still has data in it
     * doesn't work, so make sure to always flush before invalidating in case
     * any data remains that hasn't yet been made available through a barrier.
@@ -3448,10 +3459,10 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu6_emit_bin_size<CHIP>(cs, 0, 0, {
       .render_mode = RENDERING_PASS,
       .force_lrz_write_dis =
-         !cmd->device->physical_device->info->props.has_lrz_feedback,
+         !tu_sysmem_lrz_feedback_enabled(cmd->device),
       .buffers_location = BUFFERS_IN_SYSMEM,
       .lrz_feedback_zmode_mask =
-         cmd->device->physical_device->info->props.has_lrz_feedback
+         tu_sysmem_lrz_feedback_enabled(cmd->device)
             ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z
             : LRZ_FEEDBACK_NONE,
    });
@@ -10157,6 +10168,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
       trace_end_compute(&cmd->trace, cs);
    }
+
+   /* Finish A690 dispatches before later graphics state or LRZ events. */
+   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690)
+      tu_cs_emit_wfi(cs);
 
    /* For the workaround above, because it's using the "wrong" context for
     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a

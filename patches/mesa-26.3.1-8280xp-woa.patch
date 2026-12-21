@@ -174,6 +174,30 @@ diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
        } cat6;
        struct {
           unsigned w : 1; /* write */
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -4347,8 +4347,18 @@ read_phi_src(struct ir3_context *ctx, struct ir3_block *blk,
+    nir_foreach_phi_src (nsrc, nphi) {
+       if (blk->nblock == nsrc->pred) {
+          if (nir_src_is_undef(nsrc->src)) {
+-            /* Create an ir3 undef */
+-            return NULL;
++            /* Write 0 at the end of the predecessor, like emit_undef() does
++             * for every other undefined value. A phi source left undefined
++             * keeps whatever is in the register on this edge, and apps that
++             * read uninitialized variables, or leave a fragment output
++             * unwritten on some path, then get stale values.
++             */
++            type_t type =
++               utype_for_size(ir3_bitsize(ctx, nphi->def.bit_size));
++            struct ir3_builder build =
++               ir3_builder_at(ir3_before_terminator(blk));
++            return create_immed_typed_shared(
++               &build, 0, type, phi->dsts[0]->flags & IR3_REG_SHARED);
+          } else {
+             /* We need to insert the move at the end of the block */
+             struct ir3_block *old_block = ctx->block;
 diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
 --- a/src/freedreno/ir3/ir3_disk_cache.cpp
 +++ b/src/freedreno/ir3/ir3_disk_cache.cpp
@@ -854,7 +878,25 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (TU_DEBUG(FLUSHALL))
        flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
  
-@@ -629,7 +660,8 @@ void
+@@ -371,6 +402,17 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+                  TU_CMD_FLAG_WAIT_FOR_IDLE |
+                  TU_CMD_FLAG_WAIT_FOR_ME;
+ 
++   /* A690 needs prior work to be idle before CCU maintenance. The wait
++    * below still orders the cache events against subsequent work.
++    */
++   if (CHIP == A6XX && cmd_buffer->device->physical_device->dev_id.gpu_id == 690 &&
++       (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) &&
++       (flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
++                   TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
++                   TU_CMD_FLAG_CCU_CLEAN_DEPTH |
++                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)))
++      tu_cs_emit_wfi(cs);
++
+    /* Experiments show that invalidating CCU while it still has data in it
+     * doesn't work, so make sure to always flush before invalidating in case
+     * any data remains that hasn't yet been made available through a barrier.
+@@ -629,7 +671,8 @@ void
  tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
  {
     if (!cmd_buffer->state.renderpass_cache.flush_bits &&
@@ -864,7 +906,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
  
     struct tu_cs *cs = &cmd_buffer->draw_cs;
-@@ -727,7 +759,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+@@ -727,7 +770,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .color_offset = color_offset
        ));
     } else if (CHIP == A6XX) {
@@ -873,7 +915,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
           .gmem_fast_clear_disable =
              !dev->physical_device->info->props.has_gmem_fast_clear,
           .concurrent_resolve =
-@@ -738,7 +770,24 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+@@ -738,7 +781,24 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .depth_offset = depth_offset,
           .color_cache_size = color_cache_size,
           .color_offset = color_offset
@@ -899,7 +941,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  }
  
-@@ -1412,6 +1461,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+@@ -1412,6 +1472,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
        return true;
     }
  
@@ -914,7 +956,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return vsc->binning_possible && vsc->binning_useful;
  }
  
-@@ -1488,6 +1545,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+@@ -1488,6 +1556,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
        return true;
     }
  
@@ -946,7 +988,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_autotune::render_mode optimal_mode =
        cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
  
-@@ -2326,6 +2408,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+@@ -2326,6 +2419,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
           tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
           tu_cond_exec_end(cs);
        }
@@ -958,7 +1000,20 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     if (CHIP == A7XX) {
-@@ -6598,6 +6685,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -3361,10 +3459,10 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    tu6_emit_bin_size<CHIP>(cs, 0, 0, {
+       .render_mode = RENDERING_PASS,
+       .force_lrz_write_dis =
+-         !cmd->device->physical_device->info->props.has_lrz_feedback,
++         !tu_sysmem_lrz_feedback_enabled(cmd->device),
+       .buffers_location = BUFFERS_IN_SYSMEM,
+       .lrz_feedback_zmode_mask =
+-         cmd->device->physical_device->info->props.has_lrz_feedback
++         tu_sysmem_lrz_feedback_enabled(cmd->device)
+             ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z
+             : LRZ_FEEDBACK_NONE,
+    });
+@@ -6598,6 +6696,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
           cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
@@ -966,7 +1021,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
           switch (secondary->state.suspend_resume) {
           case SR_NONE:
-@@ -7179,6 +7267,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+@@ -7179,6 +7278,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
     cmd->state.pass = pass;
     cmd->state.subpass = pass->subpasses;
     cmd->state.framebuffer = fb;
@@ -974,7 +1029,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                        pRenderPassBegin->pNext);
     cmd->state.fdm_per_layer = pass->has_layered_fdm;
-@@ -7311,6 +7400,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7311,6 +7411,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
@@ -982,7 +1037,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                        pRenderingInfo->pNext);
     cmd->state.fdm_per_layer =
-@@ -7624,13 +7714,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+@@ -7624,13 +7725,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
                      const struct tu_subpass *subpass,
                      const struct tu_subpass *new_subpass)
  {
@@ -1000,7 +1055,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
     }
  
-@@ -7639,6 +7729,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+@@ -7639,6 +7740,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
      * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
      * so if they become active again, we reuse its old state.
      */
@@ -1023,7 +1078,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
        tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
     }
-@@ -8248,8 +8354,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
+@@ -8248,8 +8365,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
     uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
     if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
@@ -1033,7 +1088,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
  }
  
-@@ -9842,7 +9947,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -9842,7 +9958,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -1050,7 +1105,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint16_t *local_size = shader->variant->local_size;
     const uint32_t *num_groups = info->blocks;
-@@ -9961,8 +10074,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -9961,8 +10085,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
                                                        .localsizez = last_local_size[2] - 1));
        }
     } else {
@@ -1071,6 +1126,17 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                                                .localsizex = local_size[0] - 1,
                                                .localsizey = local_size[1] - 1,
                                                .localsizez = local_size[2] - 1),
+@@ -10034,6 +10169,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+       trace_end_compute(&cmd->trace, cs);
+    }
+ 
++   /* Finish A690 dispatches before later graphics state or LRZ events. */
++   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690)
++      tu_cs_emit_wfi(cs);
++
+    /* For the workaround above, because it's using the "wrong" context for
+     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
+     * potential race between writing the register and the CP_EXEC_CS we just
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
 --- a/src/freedreno/vulkan/tu_cmd_buffer.h
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.h
@@ -5335,6 +5401,24 @@ new file mode 100644
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -936,7 +936,7 @@ template <chip CHIP>
+ void
+ tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
++   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
+       tu_lrz_tiling_begin<CHIP>(cmd, cs);
+       return;
+    }
+@@ -971,7 +971,7 @@ template <chip CHIP>
+ void
+ tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+-   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
++   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
+       tu_lrz_tiling_end<CHIP>(cmd, cs);
+       return;
+    }
 @@ -1208,7 +1208,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
     if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
@@ -5380,6 +5464,33 @@ diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
        if (cmd->state.lrz.color_written_with_z_test) {
           tu_lrz_disable_write_for_rp(cmd, "Depth write + no color writes");
        }
+diff --git a/src/freedreno/vulkan/tu_lrz.h b/src/freedreno/vulkan/tu_lrz.h
+--- a/src/freedreno/vulkan/tu_lrz.h
++++ b/src/freedreno/vulkan/tu_lrz.h
+@@ -11,6 +11,23 @@
+ #define TU_LRZ_H
+ 
+ #include "tu_common.h"
++#include "tu_device.h"
++#include "util/u_debug.h"
++
++static inline bool
++tu_sysmem_lrz_feedback_enabled(const struct tu_device *device)
++{
++   if (!device->physical_device->info->props.has_lrz_feedback)
++      return false;
++
++   if (device->physical_device->dev_id.gpu_id == 690) {
++      static const bool a690_sysmem_lrz_fb =
++         debug_get_bool_option("TU_A690_SYSMEM_LRZ_FEEDBACK", false);
++      return a690_sysmem_lrz_fb;
++   }
++
++   return true;
++}
+ 
+ enum tu_lrz_force_disable_mask {
+    TU_LRZ_FORCE_DISABLE_LRZ = 1 << 0,
 diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
 --- a/src/freedreno/vulkan/tu_pass.cc
 +++ b/src/freedreno/vulkan/tu_pass.cc
@@ -5552,7 +5663,41 @@ diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
 diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
 --- a/src/freedreno/vulkan/tu_pipeline.cc
 +++ b/src/freedreno/vulkan/tu_pipeline.cc
-@@ -1842,14 +1842,14 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+@@ -449,18 +449,28 @@ tu6_emit_dynamic_offset(struct tu_cs *cs,
+       if (shader->const_state.dynamic_offset_loc == UINT32_MAX)
+          return;
+ 
+-      tu_cs_emit_pkt7(cs, tu6_stage2opcode(xs->type), 3 + phys_dev->usable_sets);
+-      tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(shader->const_state.dynamic_offset_loc / 4) |
++      uint32_t offset = shader->const_state.dynamic_offset_loc / 4;
++      if (xs->constlen <= offset)
++         return;
++
++      uint32_t num_units =
++         MIN2(DIV_ROUND_UP(phys_dev->usable_sets, 4), xs->constlen - offset);
++      uint32_t num_dwords = num_units * 4;
++
++      tu_cs_emit_pkt7(cs, tu6_stage2opcode(xs->type), 3 + num_dwords);
++      tu_cs_emit(cs, CP_LOAD_STATE6_0_DST_OFF(offset) |
+                CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                CP_LOAD_STATE6_0_STATE_BLOCK(tu6_stage2shadersb(xs->type)) |
+-               CP_LOAD_STATE6_0_NUM_UNIT(DIV_ROUND_UP(phys_dev->usable_sets, 4)));
++               CP_LOAD_STATE6_0_NUM_UNIT(num_units));
+       tu_cs_emit(cs, CP_LOAD_STATE6_1_EXT_SRC_ADDR(0));
+       tu_cs_emit(cs, CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(0));
+ 
+-      for (unsigned i = 0; i < phys_dev->usable_sets; i++) {
++      for (unsigned i = 0; i < num_dwords; i++) {
+          unsigned dynamic_offset_start =
+-            program->dynamic_descriptor_offsets[i] / (FDL6_TEX_CONST_DWORDS * 4);
++            i < phys_dev->usable_sets
++               ? program->dynamic_descriptor_offsets[i] / (FDL6_TEX_CONST_DWORDS * 4)
++               : 0;
+          tu_cs_emit(cs, dynamic_offset_start);
+       }
+    }
+@@ -1842,14 +1852,14 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
           if (ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX)
              attachments_referenced |= 1;
           else
@@ -5569,7 +5714,7 @@ diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipel
        }
  
        keys[MESA_SHADER_FRAGMENT].read_only_input_attachments =
-@@ -2343,7 +2343,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+@@ -2343,7 +2353,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
           }
  
           for (unsigned i = 0; i < MAX_SETS; i++) {
@@ -5760,7 +5905,15 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        return result;
     }
  
-@@ -4140,10 +4150,10 @@ tu_empty_shader_create(struct tu_device *dev,
+@@ -3409,6 +3419,7 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
+    vk_pipeline_cache_object_init(&dev->vk, &shader->base,
+                                  &tu_shader_ops, obj_key_data, key_size);
+ 
++   shader->const_state.dynamic_offset_loc = UINT32_MAX;
+    shader->const_state.fdm_ubo.idx = -1;
+    shader->const_state.dynamic_offsets_ubo.idx = -1;
+    shader->const_state.inline_uniforms_ubo.idx = -1;
+@@ -4140,10 +4151,10 @@ tu_empty_shader_create(struct tu_device *dev,
     if (!shader)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
  
@@ -5773,7 +5926,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     if (result != VK_SUCCESS) {
        vk_free(&dev->vk.alloc, shader);
-@@ -4254,9 +4264,9 @@ tu_shader_destroy(struct tu_device *dev,
+@@ -4254,9 +4265,9 @@ tu_shader_destroy(struct tu_device *dev,
     tu_cs_finish(&shader->cs);
     TU_RMV(resource_destroy, dev, &shader->bo);
  
