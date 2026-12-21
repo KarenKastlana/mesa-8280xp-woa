@@ -10,6 +10,26 @@ The README shows the Vulkan API versions reported by the Qualcomm driver (1.1), 
 
 Earlier project testing recorded OpenGL 4.6 with Zink and successful GLview 7.4 checks through OpenGL 4.5. In Eden ARM64, *Super Mario Odyssey* 1.3.0 reached 60 FPS in standard mode. The project tracked startup crashes to `TU_EARLY_PREAMBLE_PS` and swapped colors to `TU_MUTABLE_UBWC`. Both settings are off by default. These observations predate the December 16 release and do not isolate the effect of the Vulkan API version.
 
+## GitHub releases · 20261221
+
+Both the [December 21 GSL release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) (`main`) and the [December 21 experimental WDDM pre-release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221) (`wddm`) include the Adreno 690 LRZ hang fix (disabling `enable_lrz_fast_clear`, `has_lrz_dir_tracking`, and sysmem-only LRZ feedback while keeping GMEM/binning LRZ feedback, UBWC, and shader cache enabled) plus Akisaira’s [gaokun3-dev/mesa](https://github.com/gaokun3-dev/mesa) fixes (`eca2f80c` and `40266521`).
+
+| Artifact | SHA-256 |
+| --- | --- |
+| GSL Release ZIP (`20261221`) | `e1e6ce4aab5ab5cc3b66231b7b8d33729b9589307fc9be365261486e1736ba1a` |
+| GSL `vulkan_freedreno.dll` | `4604a5d8cfb3271320d37775b7fa7482f092f3c79b8d3849040cf60ba63d348f` |
+| WDDM Pre-release ZIP (`20261221`) | `c0f7571d9337371bc42c5ff9c8fca9bcc3a07bfa580ae767ef4b347cefddb6d9` |
+| WDDM `vulkan_freedreno.dll` | `384736ac6739a6820c7719d88ae82eafb39d733bc096690da6165056764dee42` |
+
+- **3-arch smoke (GSL & WDDM)**: ARM64, ARM64EC, and x64 clients all detected `Turnip Adreno (TM) 690` (Vulkan 1.3.363) and passed compute, triangle rendering (identical readback hash `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`), and Win32 presentation.
+- **WDDM 30-test suite**: **30/30 PASS** across ARM64, ARM64EC, x64, and cross-process external sync/memory and direct shared 2D `ROW_MAJOR` texture tests.
+- **MuMu benchmarks (WDDM, zero `TU_*` env vars)**: AnTuTu v12.0.4 passed cleanly with **1,204,618 total** (**197,546 GPU** — Marooned `106,870` / Coastline `90,676`; **537,219 CPU**; **226,966 MEM**; **242,887 UX**), and Master Lu also passed.
+
+## GitHub releases · 20261220-r2 & WDDM 20261220
+
+- [GSL 20261220-r2](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220-r2): Scoped `TU_A690_DRAW_SYNC` color-cache clean to active color render passes; back-to-back 3DMark Steel Nomad Light Vulkan averaged **7.354 FPS** (+5.76% vs `6.953 FPS` on initial 20261220 GSL).
+- [WDDM 20261220](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261220): Initial experimental WDDM pre-release; 3DMark Steel Nomad Light Vulkan **6.97–7.29 FPS**, 30/30 WDDM tests PASS.
+
 ## GitHub release · 20261220
 
 The [December 20 package](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261220) uses GSL. The Turnip DLL SHA-256 is `91ff120673d63061e3478a25c786eda2492288ce7dcbb558f66a2d82baf6a1a9`. ARM64, ARM64EC and x64 clients completed Vulkan compute, triangle rendering and Win32 presentation on the 8cx Gen 3 test system. The owner reported normal rendering in MuMu and **1,002 points** in one Steel Nomad Light Vulkan run with the same DLL after clearing the extra graphics tuning variables. The ZIP reuses the previous installer and Zink binaries.

@@ -20,21 +20,25 @@ When updating Mesa or LLVM, review the generated table format, decorated names a
 
 ## Adreno 690 rendering defaults
 
-The December 20 GSL build defaults to CCU concurrent resolve mode 0 and enables color-cache cleaning at draw flush points on Adreno 690. The two settings address separate parts of the rendering path. The GSL changes also wait on the most recent submission when the staging command ring wraps. DeepSeek prepared the compatibility baseline and identified the targeted CCU clean. GPT integrated it with the project's ARM64X entry-table fix and validated all three client architectures.
+The December 20 GSL build defaults to CCU concurrent resolve mode 0 and enables color-cache cleaning at draw flush points on Adreno 690 (`TU_A690_DRAW_SYNC`). The December 20 r2 update scopes the forced color-cache clean strictly to color render passes with active color attachments. The GSL changes also wait on the most recent submission when the staging command ring wraps. DeepSeek prepared the compatibility baseline and identified the targeted CCU clean. GPT integrated it with the project's ARM64X entry-table fix and validated all three client architectures.
+
+The December 21 GSL and WDDM builds fix an Adreno 690 GPU hang observed in MuMu / AnTuTu 3D by disabling `enable_lrz_fast_clear`, `has_lrz_dir_tracking`, and sysmem-only LRZ feedback (`TU_A690_SYSMEM_LRZ_FEEDBACK`, default off) while preserving GMEM/binning LRZ feedback, UBWC, and the shader cache, and adding A690 waits before CCU maintenance and after compute dispatch. An experimental direct WDDM backend (Qualcomm QCT 4.49, `-Backend wddm`) is maintained on the `wddm` branch.
 
 ## Adapted changes
 
-The project credits [strongtz/mesa](https://github.com/strongtz/mesa) and [happyme531/mesa-turnip-windows](https://github.com/happyme531/mesa-turnip-windows) for changes incorporated into this port. The original project notes recorded these abbreviated revision IDs.
+The project credits [strongtz/mesa](https://github.com/strongtz/mesa), [happyme531/mesa-turnip-windows](https://github.com/happyme531/mesa-turnip-windows), and **Akisaira** ([gaokun3-dev/mesa](https://github.com/gaokun3-dev/mesa)) for changes incorporated into this port. The original project notes recorded these abbreviated revision IDs.
 
-| Revision | Area |
-| --- | --- |
-| `977157a41a4` | Cache maintenance for host-coherent memory |
-| `c78e9baf503` | Missing graphics pipeline library variants |
-| `02983d680ef` | Multisampled rendering with cube-compatible images |
-| `b36897f` | Cleanup on dynamic command insertion failure |
-| `85358ed54db` | IR3 shader disk caching on Windows |
-| `c00f23de340` | Batching aligned buffer copies |
-| `aee36f88326` | Presentation timing mutex initialization |
+| Revision | Source | Area |
+| --- | --- | --- |
+| `977157a41a4` | `strongtz/mesa` / `happyme531` | Cache maintenance for host-coherent memory |
+| `c78e9baf503` | `strongtz/mesa` / `happyme531` | Missing graphics pipeline library variants |
+| `02983d680ef` | `strongtz/mesa` / `happyme531` | Multisampled rendering with cube-compatible images |
+| `b36897f` | `strongtz/mesa` / `happyme531` | Cleanup on dynamic command insertion failure |
+| `85358ed54db` | `strongtz/mesa` / `happyme531` | IR3 shader disk caching on Windows |
+| `c00f23de340` | `strongtz/mesa` / `happyme531` | Batching aligned buffer copies |
+| `aee36f88326` | `strongtz/mesa` / `happyme531` | Presentation timing mutex initialization |
+| `eca2f80c` | `gaokun3-dev/mesa` (Akisaira) | Initialize `dynamic_offset_loc` to `UINT32_MAX` and clamp/pad constant loads on A690 |
+| `40266521` | `gaokun3-dev/mesa` (Akisaira) | Write typed zero for undefined `ir3` phi sources |
 
 ## Experimental WDDM backend
 
