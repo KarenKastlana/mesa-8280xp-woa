@@ -59,6 +59,22 @@ diff --git a/src/freedreno/common/freedreno_dev_info.c b/src/freedreno/common/fr
  
  /**
   * Table entry for a single GPU version
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -705,7 +705,11 @@ add_gpus([
+         GPUId(chip_id=0xffff06090000, name="FD690"), # Default no-speedbin fallback
+     ], A6xxGPUInfo(
+         CHIP.A6XX,
+-        [a6xx_base, a6xx_gen4, GPUProps(broken_ds_ubwc_quirk = True)],
++        [a6xx_base, a6xx_gen4, GPUProps(
++            broken_ds_ubwc_quirk = True,
++            enable_lrz_fast_clear = False,
++            has_lrz_dir_tracking = False,
++        )],
+         num_ccu = 8,
+         tile_align_w = 64,
+         tile_align_h = 32,
 diff --git a/src/freedreno/common/freedreno_rd_output.c b/src/freedreno/common/freedreno_rd_output.c
 --- a/src/freedreno/common/freedreno_rd_output.c
 +++ b/src/freedreno/common/freedreno_rd_output.c
@@ -3833,7 +3849,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_wddm.cc b/src/freedreno/vulkan/tu_knl_w
 new file mode 100644
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_wddm.cc
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1482 @@
 +/* Experimental SC8280XP backend. Adapted from strongtz/mesa
 + * 16f87fbcc8e1aced8b2778e4df639762974f9e34, src/freedreno/vulkan/tu_knl_wddm.cc.
 + * Keep the existing Win32 presentation path. QCT 4.49 only.
@@ -3844,10 +3860,12 @@ new file mode 100644
 +#include <d3d12.h>
 +#include <dxgi1_4.h>
 +#include <wrl/client.h>
++#include <algorithm>
 +#include <memory>
 +#include <new>
 +#include <stdarg.h>
 +#include <stdio.h>
++#include <string>
 +#include <vector>
 +
 +#include "tu_buffer.h"
@@ -3882,6 +3900,49 @@ new file mode 100644
 +   uint32_t signal_count;
 +};
 +
++static constexpr size_t wddm_pm4_max_submits = 64;
++static constexpr size_t wddm_pm4_pinned_submits = 32;
++static constexpr size_t wddm_pm4_max_ibs = 16;
++static constexpr size_t wddm_pm4_max_ib_bytes = 32 * 1024;
++static constexpr size_t wddm_pm4_max_submit_bytes = 64 * 1024;
++static constexpr uint32_t wddm_pm4_max_syncs = 8;
++
++struct wddm_pm4_ib {
++   uint64_t iova;
++   uint32_t full_size;
++   size_t copied_bytes;
++};
++
++struct wddm_pm4_sync {
++   D3DKMT_HANDLE handle;
++   bool is_timeline;
++   uint64_t cpu_value_before_submit;
++   uint64_t value;
++};
++
++struct wddm_pm4_submit {
++   wddm_submit_diagnostic info;
++   const volatile uint64_t *completion_cpu;
++   uint64_t completed_before_submit;
++   wddm_pm4_sync waits[wddm_pm4_max_syncs];
++   wddm_pm4_sync signals[wddm_pm4_max_syncs];
++   wddm_pm4_ib ibs[wddm_pm4_max_ibs];
++   uint32_t dwords[wddm_pm4_max_submit_bytes / sizeof(uint32_t)];
++};
++
++struct wddm_pm4_ring {
++   wddm_pm4_ring()
++   {
++      for (size_t i = 0; i < wddm_pm4_max_submits; i++)
++         order[i] = i;
++   }
++
++   size_t count = 0;
++   /* Reorder slots without moving their PM4 payloads. */
++   size_t order[wddm_pm4_max_submits];
++   wddm_pm4_submit submits[wddm_pm4_max_submits];
++};
++
 +struct tu_wddm_device {
 +   D3DKMT_HANDLE handle;
 +   D3DKMT_CREATEPAGINGQUEUE paging;
@@ -3892,6 +3953,9 @@ new file mode 100644
 +   std::vector<wddm_retired_bo> retired;
 +   bool log_failures;
 +   wddm_submit_diagnostic last_submit;
++   /* Protected by retire_lock. Ownership passes to the first hang reporter. */
++   std::unique_ptr<wddm_pm4_ring> pm4_ring;
++   bool hang_dumped = false;
 +};
 +
 +struct wddm_sync {
@@ -4297,6 +4361,13 @@ new file mode 100644
 +   if (!w)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   w->log_failures = getenv("TU_WDDM_FAILURE_LOG") != NULL;
++   if (w->log_failures) {
++      w->pm4_ring.reset(new (std::nothrow) wddm_pm4_ring);
++      if (!w->pm4_ring) {
++         delete w;
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++   }
 +   if (device->vk.enabled_extensions.KHR_external_memory_win32) {
 +      LUID luid;
 +      memcpy(&luid, device->physical_device->device_luid, sizeof(luid));
@@ -4775,6 +4846,59 @@ new file mode 100644
 +}
 +
 +static int wddm_suspend_count(struct tu_device *, uint64_t *value) { *value = 0; return 0; }
++
++static void
++wddm_dump_pm4_syncs(FILE *file, const char *kind, const wddm_pm4_sync *syncs,
++                   uint32_t count)
++{
++   for (uint32_t i = 0; i < MIN2(count, wddm_pm4_max_syncs); i++) {
++      const auto &sync = syncs[i];
++      fprintf(file, "  %s[%u] handle=%u is_timeline=%u cpu_value_before_submit=%llu "
++                    "%s_value=%llu\n",
++              kind, i, sync.handle, (unsigned)sync.is_timeline,
++              (unsigned long long)sync.cpu_value_before_submit, kind,
++              (unsigned long long)sync.value);
++   }
++}
++
++static void
++wddm_dump_pm4(const wddm_pm4_ring &ring, D3DKMT_HANDLE device)
++{
++   const char *path = getenv("TU_WDDM_FAILURE_LOG");
++   if (!path)
++      return;
++   const std::string dump_path = std::string(path) + ".pm4.txt";
++   FILE *file = fopen(dump_path.c_str(), "a");
++   if (!file)
++      return;
++
++   fprintf(file, "device=%u submissions=%zu\n", device, ring.count);
++   for (size_t i = 0; i < ring.count; i++) {
++      const auto &submit = ring.submits[ring.order[i]];
++      const auto &info = submit.info;
++      const size_t captured_ibs = MIN2(info.ib_count, wddm_pm4_max_ibs);
++      fprintf(file, "submit_number=%u context=%u fence=%llu completed_before_submit=%llu "
++                    "wait_count=%u signal_count=%u ib_count=%zu total_bytes=%llu captured_ibs=%zu\n",
++              info.number, info.context, (unsigned long long)info.fence,
++              (unsigned long long)submit.completed_before_submit, info.wait_count,
++              info.signal_count, info.ib_count, (unsigned long long)info.ib_bytes,
++              captured_ibs);
++      wddm_dump_pm4_syncs(file, "wait", submit.waits, info.wait_count);
++      wddm_dump_pm4_syncs(file, "signal", submit.signals, info.signal_count);
++      const uint32_t *dwords = submit.dwords;
++      for (size_t j = 0; j < captured_ibs; j++) {
++         const auto &ib = submit.ibs[j];
++         fprintf(file, "  IB[%zu] iova=0x%llx full_size=%u copied_bytes=%zu\n",
++                 j, (unsigned long long)ib.iova, ib.full_size, ib.copied_bytes);
++         const size_t count = ib.copied_bytes / sizeof(*dwords);
++         for (size_t k = 0; k < count; k++)
++            fprintf(file, "%s0x%08x%c", k % 8 == 0 ? "    " : "", *dwords++,
++                    k % 8 == 7 || k + 1 == count ? '\n' : ' ');
++      }
++   }
++   fclose(file);
++}
++
 +static VkResult wddm_check_status(struct tu_device *dev)
 +{
 +   D3DKMT_GETDEVICESTATE state = {};
@@ -4784,6 +4908,14 @@ new file mode 100644
 +   if (status < 0 || state.ExecutionState != D3DKMT_DEVICEEXECUTION_ACTIVE) {
 +      auto w = dev->wddm;
 +      if (w->log_failures) {
++         std::unique_ptr<wddm_pm4_ring> snapshot;
++         AcquireSRWLockExclusive(&w->retire_lock);
++         if (!w->hang_dumped) {
++            w->hang_dumped = true;
++            snapshot = std::move(w->pm4_ring);
++         }
++         ReleaseSRWLockExclusive(&w->retire_lock);
++
 +         wddm_log_failure("GetDeviceState", status, state.ExecutionState);
 +         D3DKMT_GETDEVICESTATE fault = {};
 +         fault.hDevice = state.hDevice;
@@ -4807,6 +4939,8 @@ new file mode 100644
 +                            (unsigned long long)fault.PageFaultState.FaultedVirtualAddress,
 +                            (unsigned)fault.PageFaultState.FaultedPipelineStage,
 +                            (unsigned long long)fault.PageFaultState.FaultedPrimitiveAPISequenceNumber);
++         if (snapshot)
++            wddm_dump_pm4(*snapshot, state.hDevice);
 +      }
 +      return vk_device_set_lost(&dev->vk, "WDDM device is not active");
 +   }
@@ -4815,6 +4949,81 @@ new file mode 100644
 +
 +
 +using wddm_submit = std::vector<struct tu_cs_entry>;
++
++static void
++wddm_record_pm4(wddm_pm4_ring &ring, const wddm_submit_diagnostic &info,
++                const wddm_sync &completion, const wddm_submit &entries,
++                const struct vk_sync_wait *waits, const struct vk_sync_signal *signals)
++{
++   const uint64_t completed_before_submit = *completion.cpu;
++   size_t pending = 0;
++   for (size_t i = 0; i < ring.count; i++) {
++      const auto &previous = ring.submits[ring.order[i]];
++      /* Completion values are local to a queue. UINT64_MAX indicates loss. */
++      const uint64_t completed = previous.completion_cpu == completion.cpu ?
++         completed_before_submit : *previous.completion_cpu;
++      if (completed != UINT64_MAX && previous.info.fence <= completed)
++         continue;
++      std::swap(ring.order[pending++], ring.order[i]);
++   }
++   ring.count = pending;
++   if (ring.count == wddm_pm4_max_submits) {
++      /* Preserve the first 32 pending submits and roll the remaining slots. */
++      std::rotate(ring.order + wddm_pm4_pinned_submits,
++                  ring.order + wddm_pm4_pinned_submits + 1,
++                  ring.order + ring.count);
++      ring.count--;
++   }
++
++   auto &submit = ring.submits[ring.order[ring.count++]];
++   submit.info = info;
++   submit.completion_cpu = completion.cpu;
++   submit.completed_before_submit = completed_before_submit;
++
++   for (uint32_t i = 0; i < MIN2(info.wait_count, wddm_pm4_max_syncs); i++) {
++      const auto *sync = (const wddm_sync *)waits[i].sync;
++      const bool is_timeline = sync->base.flags & VK_SYNC_IS_TIMELINE;
++      uint64_t value = is_timeline ? waits[i].wait_value : sync->target;
++      if (!is_timeline) {
++         for (uint32_t j = 0; j < i; j++)
++            value += waits[j].sync == &sync->base;
++      }
++      submit.waits[i] = {sync->handle, is_timeline, *sync->cpu, value};
++   }
++
++   for (uint32_t i = 0; i < MIN2(info.signal_count, wddm_pm4_max_syncs); i++) {
++      const auto *sync = (const wddm_sync *)signals[i].sync;
++      const bool is_timeline = sync->base.flags & VK_SYNC_IS_TIMELINE;
++      uint64_t value = is_timeline ? signals[i].signal_value : sync->target;
++      if (!is_timeline) {
++         /* Each GPU wait on this binary sync advances its signal target. */
++         for (uint32_t j = 0; j < info.wait_count; j++)
++            value += waits[j].sync == &sync->base;
++      }
++      submit.signals[i] = {sync->handle, is_timeline, *sync->cpu, value};
++   }
++
++   size_t stored_bytes = 0;
++   for (size_t i = 0; i < MIN2(entries.size(), wddm_pm4_max_ibs); i++) {
++      const auto &entry = entries[i];
++      auto &ib = submit.ibs[i];
++      ib = {entry.bo->iova + entry.offset, entry.size, 0};
++      const auto *map = static_cast<const uint8_t *>(entry.bo->map);
++      if (!map || entry.offset >= entry.bo->size)
++         continue;
++
++      size_t bytes = MIN2(entry.size, wddm_pm4_max_ib_bytes);
++      bytes = MIN2(bytes, entry.bo->size - entry.offset);
++      bytes = MIN2(bytes, wddm_pm4_max_submit_bytes - stored_bytes);
++      ib.copied_bytes = bytes - bytes % sizeof(uint32_t);
++      if (ib.copied_bytes) {
++         memcpy(submit.dwords + stored_bytes / sizeof(uint32_t),
++                map + entry.offset, ib.copied_bytes);
++         stored_bytes += ib.copied_bytes;
++      }
++   }
++}
++
 +static void *wddm_submit_create(struct tu_device *) { return new wddm_submit; }
 +static void wddm_submit_finish(struct tu_device *, void *submit) { delete (wddm_submit *)submit; }
 +static void wddm_submit_add(struct tu_device *, void *submit, struct tu_cs_entry *entries, unsigned count)
@@ -4864,6 +5073,9 @@ new file mode 100644
 +         bytes += entry.size;
 +      w->last_submit = {dev->submit_count + 1, queue->msm_queue_id,
 +                        entries->size(), bytes, final_fence, wait_count, signal_count};
++      if (w->pm4_ring)
++         wddm_record_pm4(*w->pm4_ring, w->last_submit, *completion, *entries,
++                         waits, signals);
 +   }
 +   ReleaseSRWLockExclusive(&w->retire_lock);
 +
@@ -5123,56 +5335,7 @@ new file mode 100644
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
-@@ -237,6 +237,24 @@ tu6_disable_lrz_via_depth_view(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
-    tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
- }
- 
-+static bool
-+tu_lrz_fast_clear_enabled(const struct tu_device *device)
-+{
-+   if (TU_DEBUG(NOLRZFC))
-+      return false;
-+   if (device->physical_device->dev_id.gpu_id == 690) {
-+      /* Hardware LRZ fast clear (FD_LRZ_CLEAR) causes GPU hangs on
-+       * Adreno 690 in multi-layer/16-bit depth workloads (e.g. MuMu
-+       * AnTuTu 3D & com.tencent.uc). Keep normal LRZ enabled and fall
-+       * back to standard LRZ buffer clears by default.
-+       */
-+      static const bool a690_lrz_fc =
-+         debug_get_bool_option("TU_A690_LRZ_FC", false);
-+      return a690_lrz_fc;
-+   }
-+   return true;
-+}
-+
- static void
- tu_lrz_init_state(struct tu_cmd_buffer *cmd,
-                   const struct tu_render_pass_attachment *att,
-@@ -285,11 +303,12 @@ tu_lrz_init_state(struct tu_cmd_buffer *cmd,
-    cmd->state.lrz.color_written_with_z_test = cmd->state.resuming;
-    cmd->state.lrz.has_lrz_write_with_skipped_color_writes = false;
-    cmd->state.lrz.prev_direction = TU_LRZ_UNKNOWN;
--   /* Be optimistic and unconditionally enable fast-clear in
-+   /* Be optimistic about fast-clear in
-     * secondary cmdbufs and when reusing previous LRZ state.
-     */
-    cmd->state.lrz.fast_clear =
--      view->image->lrz_layout.lrz_fc_size > 0 && !TU_DEBUG(NOLRZFC);
-+      view->image->lrz_layout.lrz_fc_size > 0 &&
-+      tu_lrz_fast_clear_enabled(cmd->device);
- 
-    cmd->state.lrz.gpu_dir_tracking = has_gpu_tracking;
-    cmd->state.lrz.reuse_previous_state = !clears_depth;
-@@ -1075,7 +1094,7 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
- 
-    bool fast_clear = image->lrz_layout.lrz_fc_size &&
-                      tu_lrzfc_depth_supported<CHIP>(pDepthStencil->depth) &&
--                     !TU_DEBUG(NOLRZFC);
-+                     tu_lrz_fast_clear_enabled(cmd->device);
- 
-    tu6_emit_lrz_buffer<CHIP>(&cmd->cs, image);
- 
-@@ -1208,7 +1227,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
+@@ -1208,7 +1208,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
     if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
  
@@ -5181,7 +5344,7 @@ diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
     return fs->fs.dynamic_input_attachments_used & (1u << stencil_idx);
  }
  
-@@ -1520,17 +1539,33 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+@@ -1520,17 +1520,33 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
      * enable LRZ write.  But this would cause early-z/lrz to discard
      * fragments from draw A which should be visible due to draw B.
      */
