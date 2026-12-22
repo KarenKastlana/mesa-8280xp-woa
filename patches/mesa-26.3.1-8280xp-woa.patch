@@ -62,13 +62,14 @@ diff --git a/src/freedreno/common/freedreno_dev_info.c b/src/freedreno/common/fr
 diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
 --- a/src/freedreno/common/freedreno_devices.py
 +++ b/src/freedreno/common/freedreno_devices.py
-@@ -705,7 +705,11 @@ add_gpus([
+@@ -705,7 +705,12 @@ add_gpus([
          GPUId(chip_id=0xffff06090000, name="FD690"), # Default no-speedbin fallback
      ], A6xxGPUInfo(
          CHIP.A6XX,
 -        [a6xx_base, a6xx_gen4, GPUProps(broken_ds_ubwc_quirk = True)],
 +        [a6xx_base, a6xx_gen4, GPUProps(
 +            broken_ds_ubwc_quirk = True,
++            has_lrz_feedback = False,
 +            enable_lrz_fast_clear = False,
 +            has_lrz_dir_tracking = False,
 +        )],
@@ -844,8 +845,8 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   if (CHIP != A6XX || cmd_buffer->device->physical_device->dev_id.gpu_id != 690)
 +      return false;
 +
-+   /* Keep the targeted per-draw color clean confirmed on A690. */
-+   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
++   /* Opt-in fallback for A690 per-draw color cache cleaning. */
++   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", false);
 +   if (!enabled)
 +      return false;
 +
@@ -1000,19 +1001,6 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     if (CHIP == A7XX) {
-@@ -3361,10 +3459,10 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-    tu6_emit_bin_size<CHIP>(cs, 0, 0, {
-       .render_mode = RENDERING_PASS,
-       .force_lrz_write_dis =
--         !cmd->device->physical_device->info->props.has_lrz_feedback,
-+         !tu_sysmem_lrz_feedback_enabled(cmd->device),
-       .buffers_location = BUFFERS_IN_SYSMEM,
-       .lrz_feedback_zmode_mask =
--         cmd->device->physical_device->info->props.has_lrz_feedback
-+         tu_sysmem_lrz_feedback_enabled(cmd->device)
-             ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z
-             : LRZ_FEEDBACK_NONE,
-    });
 @@ -6598,6 +6696,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
@@ -5401,24 +5389,6 @@ new file mode 100644
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
-@@ -936,7 +936,7 @@ template <chip CHIP>
- void
- tu_lrz_sysmem_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
- {
--   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
-+   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
-       tu_lrz_tiling_begin<CHIP>(cmd, cs);
-       return;
-    }
-@@ -971,7 +971,7 @@ template <chip CHIP>
- void
- tu_lrz_sysmem_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
- {
--   if (cmd->device->physical_device->info->props.has_lrz_feedback) {
-+   if (tu_sysmem_lrz_feedback_enabled(cmd->device)) {
-       tu_lrz_tiling_end<CHIP>(cmd, cs);
-       return;
-    }
 @@ -1208,7 +1208,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
     if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
@@ -5467,27 +5437,12 @@ diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 diff --git a/src/freedreno/vulkan/tu_lrz.h b/src/freedreno/vulkan/tu_lrz.h
 --- a/src/freedreno/vulkan/tu_lrz.h
 +++ b/src/freedreno/vulkan/tu_lrz.h
-@@ -11,6 +11,23 @@
+@@ -11,6 +11,8 @@
  #define TU_LRZ_H
  
  #include "tu_common.h"
 +#include "tu_device.h"
 +#include "util/u_debug.h"
-+
-+static inline bool
-+tu_sysmem_lrz_feedback_enabled(const struct tu_device *device)
-+{
-+   if (!device->physical_device->info->props.has_lrz_feedback)
-+      return false;
-+
-+   if (device->physical_device->dev_id.gpu_id == 690) {
-+      static const bool a690_sysmem_lrz_fb =
-+         debug_get_bool_option("TU_A690_SYSMEM_LRZ_FEEDBACK", false);
-+      return a690_sysmem_lrz_fb;
-+   }
-+
-+   return true;
-+}
  
  enum tu_lrz_force_disable_mask {
     TU_LRZ_FORCE_DISABLE_LRZ = 1 << 0,

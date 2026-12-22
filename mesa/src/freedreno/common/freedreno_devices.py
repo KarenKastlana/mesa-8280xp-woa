@@ -707,6 +707,7 @@ add_gpus([
         CHIP.A6XX,
         [a6xx_base, a6xx_gen4, GPUProps(
             broken_ds_ubwc_quirk = True,
+            has_lrz_feedback = False,
             enable_lrz_fast_clear = False,
             has_lrz_dir_tracking = False,
         )],
