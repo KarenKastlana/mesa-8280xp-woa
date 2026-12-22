@@ -361,8 +361,8 @@ tu_a690_clean_color_cache(const struct tu_cmd_buffer *cmd_buffer)
    if (CHIP != A6XX || cmd_buffer->device->physical_device->dev_id.gpu_id != 690)
       return false;
 
-   /* Keep the targeted per-draw color clean confirmed on A690. */
-   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", true);
+   /* Opt-in fallback for A690 per-draw color cache cleaning. */
+   static const bool enabled = debug_get_bool_option("TU_A690_DRAW_SYNC", false);
    if (!enabled)
       return false;
 
@@ -3459,10 +3459,10 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu6_emit_bin_size<CHIP>(cs, 0, 0, {
       .render_mode = RENDERING_PASS,
       .force_lrz_write_dis =
-         !tu_sysmem_lrz_feedback_enabled(cmd->device),
+         !cmd->device->physical_device->info->props.has_lrz_feedback,
       .buffers_location = BUFFERS_IN_SYSMEM,
       .lrz_feedback_zmode_mask =
-         tu_sysmem_lrz_feedback_enabled(cmd->device)
+         cmd->device->physical_device->info->props.has_lrz_feedback
             ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z
             : LRZ_FEEDBACK_NONE,
    });

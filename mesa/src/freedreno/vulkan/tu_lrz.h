@@ -14,21 +14,6 @@
 #include "tu_device.h"
 #include "util/u_debug.h"
 
-static inline bool
-tu_sysmem_lrz_feedback_enabled(const struct tu_device *device)
-{
-   if (!device->physical_device->info->props.has_lrz_feedback)
-      return false;
-
-   if (device->physical_device->dev_id.gpu_id == 690) {
-      static const bool a690_sysmem_lrz_fb =
-         debug_get_bool_option("TU_A690_SYSMEM_LRZ_FEEDBACK", false);
-      return a690_sysmem_lrz_fb;
-   }
-
-   return true;
-}
-
 enum tu_lrz_force_disable_mask {
    TU_LRZ_FORCE_DISABLE_LRZ = 1 << 0,
    TU_LRZ_FORCE_DISABLE_WRITE = 1 << 1,
