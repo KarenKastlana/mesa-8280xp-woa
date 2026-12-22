@@ -1,6 +1,6 @@
 # Mesa Turnip for Snapdragon 8cx Gen 3
 
-[Download GSL release (Latest)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) · [WDDM Pre-release (`wddm` branch)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
+[Download GSL release (Latest)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261222) · [WDDM Pre-release (`wddm` branch)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261222) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Build from source](docs/BUILD.md)
 
 **If a game asks for Vulkan 1.3 or an emulator shows broken graphics, try Turnip.** This project brings Mesa’s Vulkan driver to Windows 11 on Arm laptops with the Snapdragon 8cx Gen 3 (SC8280XP) and Adreno 690.
 
@@ -20,15 +20,15 @@ On our MateBook E Go, Turnip meets the Vulkan 1.3 version requirement that the o
 
 **Example · Eden emulator** — In an earlier ARM64 test of *Super Mario Odyssey* 1.3.0, the game reached **60 FPS** with correct colors and no visible screen corruption. Two experimental settings had caused startup crashes and swapped red and blue. We left both off by default. For Eden, choose **Vulkan** and use the **standard** launcher, not Turbo.
 
-The **December 21 GSL and WDDM builds** fix an Adreno 690 GPU hang by disabling LRZ fast clear, GPU direction tracking, and sysmem-only LRZ feedback on A690 (`TU_A690_SYSMEM_LRZ_FEEDBACK`, off by default) while retaining GMEM/binning LRZ feedback, UBWC, and the shader cache, plus A690 waits before CCU maintenance and after compute dispatch. They also include two upstream-style fixes from **Akisaira** ([gaokun3-dev/mesa](https://github.com/gaokun3-dev/mesa)): initializing `dynamic_offset_loc` with constant load clamping/padding (`eca2f80c`) and writing typed zero values for undefined `ir3` phi sources (`40266521`).
+The December 22 GSL and WDDM builds disable LRZ feedback across all Adreno 690 render paths (`has_lrz_feedback = False`). LRZ fast clear and direction tracking remain disabled, and the A690 waits before CCU maintenance and after compute dispatch remain in place. Per-draw color cache cleaning defaults to off. Set `TU_A690_DRAW_SYNC=1` to opt in to the fallback. The builds include Akisaira’s constant-load clamping and padding fix (`eca2f80c`) and typed zero for undefined ir3 phi sources (`40266521`).
 
 The **December 20 r2** baseline already keeps `TU_A690_DRAW_SYNC` enabled by default (fixing intermittent MuMu checkerboard artifacts on Adreno 690) while scoping the forced color cache clean strictly to color render passes with active color attachments — recovering **+5.76% FPS** in back-to-back 3DMark Steel Nomad Light runs (`6.953` → `7.354 FPS`) with no extra Turnip tuning variables.
 
-An **experimental direct WDDM backend** (Qualcomm QCT 4.49, `-Backend wddm`) is available on the [`wddm` branch](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) and as a [Pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221). It includes the same A690 fixes, multithreaded BO retirement fix, opt-in PM4 failure flight recorder (`TU_WDDM_FAILURE_LOG`), and opt-in Win32 external timeline semaphore / direct shared D3D12 2D `ROW_MAJOR` texture import (`TU_WDDM_EXTERNAL_SEMAPHORE=1`, `TU_WDDM_EXTERNAL_MEMORY=1`).
+An **experimental direct WDDM backend** (Qualcomm QCT 4.49, `-Backend wddm`) is available on the [`wddm` branch](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) and as a [Pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261222). It includes the same A690 fixes, multithreaded BO retirement fix, opt-in PM4 failure flight recorder (`TU_WDDM_FAILURE_LOG`), and opt-in Win32 external timeline semaphore / direct shared D3D12 2D `ROW_MAJOR` texture import (`TU_WDDM_EXTERNAL_SEMAPHORE=1`, `TU_WDDM_EXTERNAL_MEMORY=1`).
 
 ## Try it with one application
 
-1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261221.zip` (GSL Latest) or `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261221.zip` (WDDM Pre-release) from [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) and extract the entire archive.
+1. Download `mesa-turnip-26.3.1-8280xp-arm64x-20261222.zip` (GSL Latest) or `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261222.zip` (WDDM Pre-release) from [Releases](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) and extract the entire archive.
 2. Close the application. Drag its executable onto `turnip\vulkan\run-with-turnip.cmd`.
 3. Check the Vulkan device name in the application. On the test machine, it reads **Turnip Adreno (TM) 690** with **Vulkan 1.3.363**.
 
@@ -56,7 +56,7 @@ Run `Install-Turnip.bat` and approve the administrator prompt. The installer cop
 ## What we verified
 
 On a HUAWEI MateBook E Go with the 8cx Gen 3:
-- **December 21 GSL & WDDM builds**: ARM64, ARM64EC and x64 clients each passed Vulkan compute, triangle rendering (identical readback hash), and Win32 presentation. WDDM passed all **30/30** external sync, external memory, direct shared 2D texture, and cross-process tests. In MuMu with zero `TU_*` environment variables, AnTuTu v12.0.4 passed cleanly with **1,204,618 total** (**197,546 GPU** / **242,887 UX**), and Master Lu also passed.
+- In reported MuMu testing, AnTuTu v12.0.4 completed without checkerboard artifacts and scored **1,330,974 total**, **261,654 GPU** (**121,998 Marooned**, **139,656 Coastline**) and **239,621 UX**. The GPU score rose **32.5%** from 197,546. Seer ran at **2K and 60/90 FPS** without checkerboard artifacts. GSL passed ARM64, ARM64EC and x64 compute, triangle rendering and Win32 presentation with zero `TU_*` variables. All three detected Turnip Adreno (TM) 690 and produced triangle readback SHA-256 `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`. WDDM passed 6/30 with zero `TU_*` variables. The 24 external-sharing cases require extension opt-ins. The suite passed 30/30 with `TU_WDDM_EXTERNAL_MEMORY=1` and `TU_WDDM_EXTERNAL_SEMAPHORE=1`.
 - **December 20 r2 GSL & WDDM 3DMark baseline**: In back-to-back 3DMark Steel Nomad Light Vulkan runs (`TU_A690_DRAW_SYNC` default ON), GSL r2 averaged **7.354 FPS** (+5.76% over the initial December 20 GSL build at 6.953 FPS / 1,002 points), and WDDM completed cleanly at **6.97–7.29 FPS**.
 
 A separate local suite build scored **1,082 points (8.02 FPS)** in 3DMark Steel Nomad Light Vulkan on the same machine. The two binaries differ. The [validation record](docs/EVIDENCE_INDEX.md) identifies the build used for each result.

@@ -10,6 +10,19 @@ The README shows the Vulkan API versions reported by the Qualcomm driver (1.1), 
 
 Earlier project testing recorded OpenGL 4.6 with Zink and successful GLview 7.4 checks through OpenGL 4.5. In Eden ARM64, *Super Mario Odyssey* 1.3.0 reached 60 FPS in standard mode. The project tracked startup crashes to `TU_EARLY_PREAMBLE_PS` and swapped colors to `TU_MUTABLE_UBWC`. Both settings are off by default. These observations predate the December 16 release and do not isolate the effect of the Vulkan API version.
 
+## Local release builds · 20261222
+
+The December 22 GSL and WDDM builds disable LRZ feedback across all Adreno 690 render paths (`has_lrz_feedback = False`). LRZ fast clear and direction tracking remain disabled, and the A690 waits before CCU maintenance and after compute dispatch remain in place. Per-draw color cache cleaning defaults to off. Set `TU_A690_DRAW_SYNC=1` to opt in to the fallback. The builds include Akisaira’s constant-load clamping and padding fix (`eca2f80c`) and typed zero for undefined ir3 phi sources (`40266521`).
+
+In reported MuMu testing, AnTuTu v12.0.4 completed without checkerboard artifacts and scored **1,330,974 total**, **261,654 GPU** (**121,998 Marooned**, **139,656 Coastline**) and **239,621 UX**. The GPU score rose **32.5%** from 197,546. Seer ran at **2K and 60/90 FPS** without checkerboard artifacts.
+
+GSL passed ARM64, ARM64EC and x64 compute, triangle rendering and Win32 presentation with zero `TU_*` variables. All three detected Turnip Adreno (TM) 690 and produced triangle readback SHA-256 `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`. WDDM passed 6/30 with zero `TU_*` variables. The 24 external-sharing cases require extension opt-ins. The suite passed 30/30 with `TU_WDDM_EXTERNAL_MEMORY=1` and `TU_WDDM_EXTERNAL_SEMAPHORE=1`.
+
+| Backend | Release tag | DLL SHA-256 | ZIP bytes | ZIP SHA-256 |
+| --- | --- | --- | ---: | --- |
+| GSL | `v26.3.1-8280xp-arm64x-20261222` | `2e4ddbb3ed2166a3d4d0351257aefbea3a693b2646ea71afc18d90b344f89c5d` | 15,056,894 | `374dabb58c77143c87b821f539efef007ab06ffb9fa64f93db4f6f8f73455e90` |
+| WDDM | `v26.3.1-8280xp-arm64x-wddm-20261222` | `c536d38c4607b2a1c6daa5aad1ca733f5ca8adf1e0800cd14f9dc170b1c6a52f` | 15,067,995 | `a49753be44832cd5bbf975174415407e1e5b8d1c1ef3b7309f738065cd58c6eb` |
+
 ## GitHub releases · 20261221
 
 Both the [December 21 GSL release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) (`main`) and the [December 21 experimental WDDM pre-release](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221) (`wddm`) include the Adreno 690 LRZ hang fix (disabling `enable_lrz_fast_clear`, `has_lrz_dir_tracking`, and sysmem-only LRZ feedback while keeping GMEM/binning LRZ feedback, UBWC, and shader cache enabled) plus Akisaira’s [gaokun3-dev/mesa](https://github.com/gaokun3-dev/mesa) fixes (`eca2f80c` and `40266521`).

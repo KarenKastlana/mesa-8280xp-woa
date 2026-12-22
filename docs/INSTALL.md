@@ -4,7 +4,7 @@
 
 ## Try one application
 
-Extract the [GSL release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261221) (or the [experimental WDDM pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261221)). From the directory containing `Install-Turnip.bat`, run the following in PowerShell, replacing the example path with the executable you want to launch.
+Extract the [GSL release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261222) (or the [experimental WDDM pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261222)). From the directory containing `Install-Turnip.bat`, run the following in PowerShell, replacing the example path with the executable you want to launch.
 
 ```powershell
 .\turnip\vulkan\run-with-turnip.cmd "C:\Apps\Viewer\Viewer.exe"
@@ -38,3 +38,5 @@ The standalone release lacks the DXVK and vkd3d-proton libraries listed under Aâ
 1. Close affected applications. If you used option 4, use option 5 on the same folder while its `_turnip_deployed.txt` and `_turnip_backup` are still present. Without the manifest, the restore routine falls back to a fixed list of DLL names and can remove unrelated files. Inspect the folder manually in that case.
 2. To stop using the user-wide override, select option 2. Windows resumes its normal driver discovery, which can include other installed Vulkan implementations.
 3. To remove the installation, save any personal files under the Turnip installation and toolbox directories before running `Uninstall-Turnip.bat`. It deletes both directories and the desktop shortcut and clears the four variables. Restore prior custom values manually if needed.
+
+The December 22 GSL and WDDM builds disable LRZ feedback across all Adreno 690 render paths (`has_lrz_feedback = False`). LRZ fast clear and direction tracking remain disabled, and the A690 waits before CCU maintenance and after compute dispatch remain in place. Per-draw color cache cleaning defaults to off. Set `TU_A690_DRAW_SYNC=1` to opt in to the fallback.

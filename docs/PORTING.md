@@ -22,7 +22,7 @@ When updating Mesa or LLVM, review the generated table format, decorated names a
 
 The December 20 GSL build defaults to CCU concurrent resolve mode 0 and enables color-cache cleaning at draw flush points on Adreno 690 (`TU_A690_DRAW_SYNC`). The December 20 r2 update scopes the forced color-cache clean strictly to color render passes with active color attachments. The GSL changes also wait on the most recent submission when the staging command ring wraps. DeepSeek prepared the compatibility baseline and identified the targeted CCU clean. GPT integrated it with the project's ARM64X entry-table fix and validated all three client architectures.
 
-The December 21 GSL and WDDM builds fix an Adreno 690 GPU hang observed in MuMu / AnTuTu 3D by disabling `enable_lrz_fast_clear`, `has_lrz_dir_tracking`, and sysmem-only LRZ feedback (`TU_A690_SYSMEM_LRZ_FEEDBACK`, default off) while preserving GMEM/binning LRZ feedback, UBWC, and the shader cache, and adding A690 waits before CCU maintenance and after compute dispatch. An experimental direct WDDM backend (Qualcomm QCT 4.49, `-Backend wddm`) is maintained on the `wddm` branch.
+The December 22 GSL and WDDM builds disable LRZ feedback across all Adreno 690 render paths (`has_lrz_feedback = False`). LRZ fast clear and direction tracking remain disabled, and the A690 waits before CCU maintenance and after compute dispatch remain in place. Per-draw color cache cleaning defaults to off. Set `TU_A690_DRAW_SYNC=1` to opt in to the fallback. An experimental direct WDDM backend (Qualcomm QCT 4.49, `-Backend wddm`) is maintained on the `wddm` branch.
 
 ## Adapted changes
 
