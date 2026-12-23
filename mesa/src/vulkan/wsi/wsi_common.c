@@ -825,6 +825,7 @@ wsi_configure_image(const struct wsi_swapchain *chain,
          view_formats[i] = format_list_in->pViewFormats[i];
       }
       assert(format_found);
+      (void)format_found;
 
       info->format_list = (VkImageFormatListCreateInfo) {
          .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,

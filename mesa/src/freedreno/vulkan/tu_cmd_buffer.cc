@@ -798,7 +798,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
       if (m > 0) {
          reg.value = (reg.value & ~(3u << 2)) | ((uint32_t)(m & 3) << 2);
       }
-      tu_cs_emit_write_reg(cs, REG_A6XX_RB_CCU_CNTL, reg.value);
+      tu_cs_emit_write_reg(cs, reg.reg, reg.value);
    }
 }
 
@@ -2315,7 +2315,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
                         ? A6XX_SP_CHICKEN_BITS_EOLM_ENABLE
                         : 0);
             break;
-         case REG_A7XX_SP_CHICKEN_BITS_2:
+         case SP_CHICKEN_BITS_2(A7XX).reg:
             if (phys_dev->info->props.has_independent_icache_miss &&
                 dev->instance->drirc.perf.independent_icache_miss)
                value |= A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS;
@@ -10169,9 +10169,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       trace_end_compute(&cmd->trace, cs);
    }
 
-   /* Finish A690 dispatches before later graphics state or LRZ events. */
-   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690)
-      tu_cs_emit_wfi(cs);
+   /* Finish A690 dispatches before later graphics state or LRZ events by default. */
+   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690) {
+      static const bool compute_wfi =
+         debug_get_bool_option("TU_A690_COMPUTE_WFI", true);
+      if (compute_wfi)
+         tu_cs_emit_wfi(cs);
+   }
 
    /* For the workaround above, because it's using the "wrong" context for
     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a

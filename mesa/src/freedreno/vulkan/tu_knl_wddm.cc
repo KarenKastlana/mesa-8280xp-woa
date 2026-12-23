@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string>
@@ -301,6 +302,28 @@ wddm_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *sr
    return VK_SUCCESS;
 }
 
+struct wddm_tls_event {
+   HANDLE handle = NULL;
+
+   ~wddm_tls_event() { discard(); }
+
+   HANDLE get()
+   {
+      if (!handle)
+         handle = CreateEventW(NULL, FALSE, FALSE, NULL);
+      return handle;
+   }
+
+   void discard()
+   {
+      if (handle)
+         CloseHandle(handle);
+      handle = NULL;
+   }
+};
+
+static thread_local wddm_tls_event wddm_wait_event;
+
 static VkResult
 wddm_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t value,
                 enum vk_sync_wait_flags, uint64_t deadline)
@@ -309,18 +332,24 @@ wddm_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t value,
    auto s = (struct wddm_sync *)sync;
    if (!(sync->flags & VK_SYNC_IS_TIMELINE))
       value = s->target;
-   uint64_t current = *s->cpu;
-   MemoryBarrier();
-   if (current == UINT64_MAX)
-      return wddm_check_status(dev);
-   if (current >= value)
-      return VK_SUCCESS;
-   uint64_t now = os_time_get_nano();
-   if (deadline <= now)
-      return VK_TIMEOUT;
+   uint64_t now;
+   for (unsigned i = 0;; i++) {
+      uint64_t current = *s->cpu;
+      MemoryBarrier();
+      if (current == UINT64_MAX)
+         return wddm_check_status(dev);
+      if (current >= value)
+         return VK_SUCCESS;
+      now = os_time_get_nano();
+      if (deadline <= now)
+         return VK_TIMEOUT;
+      if (i == 64)
+         break;
+      YieldProcessor();
+   }
    DWORD timeout = deadline == UINT64_MAX ? INFINITE :
-      deadline <= now ? 0 : (DWORD)MIN2(DIV_ROUND_UP(deadline - now, 1000000), INFINITE - 1ULL);
-   HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+      (DWORD)MIN2(DIV_ROUND_UP(deadline - now, 1000000), INFINITE - 1ULL);
+   HANDLE event = wddm_wait_event.get();
    if (!event)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
@@ -331,10 +360,15 @@ wddm_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t value,
    wait.hAsyncEvent = event;
    NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromCpu(&wait);
    DWORD result = status >= 0 ? WaitForSingleObject(event, timeout) : WAIT_FAILED;
-   CloseHandle(event);
+   /* An abandoned registration can still signal its event. */
+   if (result != WAIT_OBJECT_0)
+      wddm_wait_event.discard();
    MemoryBarrier();
-   if (*s->cpu == UINT64_MAX)
-      return wddm_check_status(dev);
+   if (result == WAIT_FAILED || *s->cpu == UINT64_MAX) {
+      VkResult device_status = wddm_check_status(dev);
+      if (device_status != VK_SUCCESS || result != WAIT_FAILED)
+         return device_status;
+   }
    return result == WAIT_OBJECT_0 ? VK_SUCCESS : result == WAIT_TIMEOUT ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
 }
 
@@ -459,23 +493,44 @@ wddm_collect_retired(struct tu_device *dev)
    if (vk_device_is_lost_no_report(&dev->vk))
       return;
    auto w = dev->wddm;
+   /* Keep small batches allocation-free. Queue targets and the retirement
+    * list share this lock, so never enter KMT while holding it.
+    */
+   struct tu_bo *ready[16];
+   size_t count = 0;
+   std::vector<struct tu_bo *> overflow;
    AcquireSRWLockExclusive(&w->retire_lock);
    for (size_t i = 0; i < w->retired.size();) {
       auto &entry = w->retired[i];
       bool complete = true;
       for (size_t q = 0; q < entry.values.size(); q++) {
-         uint64_t value = *w->completions[q].sync->cpu;
-         complete &= value != UINT64_MAX && value >= entry.values[q];
+         const uint64_t value = *w->completions[q].sync->cpu;
+         if (value == UINT64_MAX || value < entry.values[q]) {
+            complete = false;
+            break;
+         }
       }
       if (!complete) {
          i++;
          continue;
       }
-      MemoryBarrier();
-      wddm_bo_release(dev, entry.bo);
-      w->retired.erase(w->retired.begin() + i);
+      if (count < ARRAY_SIZE(ready))
+         ready[count++] = entry.bo;
+      else
+         overflow.push_back(entry.bo);
+      if (i + 1 != w->retired.size())
+         entry = std::move(w->retired.back());
+      w->retired.pop_back();
    }
    ReleaseSRWLockExclusive(&w->retire_lock);
+
+   if (count) {
+      MemoryBarrier();
+      for (size_t i = 0; i < count; i++)
+         wddm_bo_release(dev, ready[i]);
+      for (auto bo : overflow)
+         wddm_bo_release(dev, bo);
+   }
 }
 
 static bool
@@ -483,7 +538,7 @@ wddm_wait_paging(struct tu_device *dev, uint64_t value)
 {
    auto fence = (volatile uint64_t *)dev->wddm->paging.FenceValueCPUVirtualAddress;
    if (*fence < value) {
-      HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+      HANDLE event = wddm_wait_event.get();
       if (!event)
          return false;
       D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
@@ -494,11 +549,17 @@ wddm_wait_paging(struct tu_device *dev, uint64_t value)
       wait.hAsyncEvent = event;
       NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromCpu(&wait);
       DWORD waited = status >= 0 ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
-      CloseHandle(event);
-      if (waited != WAIT_OBJECT_0)
+      if (waited != WAIT_OBJECT_0) {
+         wddm_wait_event.discard();
+         if (waited == WAIT_FAILED || *fence == UINT64_MAX)
+            wddm_check_status(dev);
          return false;
+      }
    }
-   return *fence != UINT64_MAX && *fence >= value;
+   const uint64_t current = *fence;
+   if (current == UINT64_MAX)
+      wddm_check_status(dev);
+   return current != UINT64_MAX && current >= value;
 }
 
 static VkResult
@@ -561,8 +622,14 @@ wddm_device_finish(struct tu_device *device)
    if (!device->wddm)
       return;
    wddm_collect_retired(device);
-   for (auto &entry : device->wddm->retired)
-      wddm_bo_release(device, entry.bo);
+   /* All queue contexts have been closed. Lost devices may have markers
+    * that will never signal. Leave those allocations and mappings to KMT
+    * device teardown instead of explicitly releasing unfinished BOs.
+    */
+   std::vector<wddm_retired_bo> pending;
+   AcquireSRWLockExclusive(&device->wddm->retire_lock);
+   pending.swap(device->wddm->retired);
+   ReleaseSRWLockExclusive(&device->wddm->retire_lock);
    for (const auto &completion : device->wddm->completions) {
       wddm_sync_finish(&device->vk, &completion.sync->base);
       free(completion.sync);
@@ -573,6 +640,8 @@ wddm_device_finish(struct tu_device *device)
    D3DKMT_DESTROYDEVICE destroy = {};
    destroy.hDevice = device->wddm->handle;
    D3DKMTDestroyDevice(&destroy);
+   for (auto &entry : pending)
+      free(entry.bo);
    delete device->wddm;
    device->wddm = NULL;
 }
@@ -1189,10 +1258,15 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
 {
    auto dev = queue->device;
    auto entries = (wddm_submit *)submission;
-   const char *trace_app = getenv("TU_WDDM_TRACE_APP");
+   static const auto trace_app = []() -> std::optional<std::string> {
+      const char *value = getenv("TU_WDDM_TRACE_APP");
+      if (value)
+         return std::string(value);
+      return std::nullopt;
+   }();
    const char *app = dev->instance->vk.app_info.app_name;
-   const bool trace = trace_app && app && strstr(app, trace_app);
-   const bool split = debug_get_bool_option("TU_WDDM_SPLIT_IB", false);
+   const bool trace = trace_app && app && strstr(app, trace_app->c_str());
+   static const bool split = debug_get_bool_option("TU_WDDM_SPLIT_IB", false);
    if (!split && entries->size() > (65536 - 200) / 24)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    for (const auto &entry : *entries) {
@@ -1202,7 +1276,31 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
 
    const uint32_t count = split ? 1 : entries->size();
    const uint32_t size = 200 + count * 24;
-   std::vector<uint32_t> data(entries->empty() ? 0 : size / 4, 0);
+   uint32_t stack_data[512];
+   std::vector<uint32_t> heap_data;
+   uint32_t *data = stack_data;
+   if (!entries->empty()) {
+      if (size <= sizeof(stack_data)) {
+         memset(stack_data, 0, size);
+      } else {
+         heap_data.resize(size / sizeof(uint32_t));
+         data = heap_data.data();
+      }
+   }
+
+   D3DKMT_HANDLE stack_handles[16];
+   UINT64 stack_values[16];
+   std::vector<D3DKMT_HANDLE> heap_handles;
+   std::vector<UINT64> heap_values;
+   auto handles = stack_handles;
+   auto values = stack_values;
+   const uint32_t sync_count = trace ? 1 : MAX2(wait_count, signal_count + 1);
+   if (sync_count > ARRAY_SIZE(stack_handles)) {
+      heap_handles.resize(sync_count);
+      heap_values.resize(sync_count);
+      handles = heap_handles.data();
+      values = heap_values.data();
+   }
 
    /* Reserve the final marker before queuing any work. BO retirement can
     * run during submission, including while the GPU signals Vulkan fences.
@@ -1232,24 +1330,34 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
                          dev->submit_count, queue->msm_queue_id, entries->size(), wait_count,
                          signal_count, (unsigned long long)*queue->wddm_completion->cpu,
                          (unsigned long long)queue->gfx_timepoint);
-   for (uint32_t i = 0; i < wait_count; i++) {
-      auto sync = (struct wddm_sync *)waits[i].sync;
-      UINT64 value = (sync->base.flags & VK_SYNC_IS_TIMELINE) ? waits[i].wait_value : sync->target;
-      if (trace)
-         wddm_log_diagnostic("  wait handle=%u counter=%llu target=%llu", sync->handle,
-                            (unsigned long long)*sync->cpu, (unsigned long long)value);
+   for (uint32_t first = 0; first < wait_count;) {
+      const uint32_t batch = trace ? 1 : wait_count;
+      for (uint32_t i = 0; i < batch; i++) {
+         const auto &entry = waits[first + i];
+         auto sync = (struct wddm_sync *)entry.sync;
+         handles[i] = sync->handle;
+         values[i] = (sync->base.flags & VK_SYNC_IS_TIMELINE) ? entry.wait_value : sync->target;
+         if (trace)
+            wddm_log_diagnostic("  wait handle=%u counter=%llu target=%llu", sync->handle,
+                               (unsigned long long)*sync->cpu, (unsigned long long)values[i]);
+      }
       D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait = {};
       wait.hContext = queue->msm_queue_id;
-      wait.ObjectCount = 1;
-      wait.ObjectHandleArray = &sync->handle;
-      wait.MonitoredFenceValueArray = &value;
+      wait.ObjectCount = batch;
+      wait.ObjectHandleArray = handles;
+      wait.MonitoredFenceValueArray = values;
       NTSTATUS status = D3DKMTWaitForSynchronizationObjectFromGpu(&wait);
       if (status < 0) {
-         wddm_log_failure("WaitForSynchronizationObjectFromGpu", status, i);
+         wddm_log_failure("WaitForSynchronizationObjectFromGpu", status, first);
+         wddm_check_status(dev);
          return vk_device_set_lost(&dev->vk, "WDDM GPU wait failed");
       }
-      if (!(sync->base.flags & VK_SYNC_IS_TIMELINE))
-         sync->target++;
+      for (uint32_t i = 0; i < batch; i++) {
+         auto sync = (struct wddm_sync *)waits[first + i].sync;
+         if (!(sync->base.flags & VK_SYNC_IS_TIMELINE))
+            sync->target++;
+      }
+      first += batch;
    }
    for (size_t first = 0; first < entries->size();) {
       data[0] = 0xccaabbee;
@@ -1278,13 +1386,14 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
       submit.CommandLength = (*entries)[first].size;
       submit.BroadcastContextCount = 1;
       submit.BroadcastContext[0] = queue->msm_queue_id;
-      submit.pPrivateDriverData = data.data();
+      submit.pPrivateDriverData = data;
       submit.PrivateDriverDataSize = size;
       MemoryBarrier();
       NTSTATUS status = D3DKMTSubmitCommand(&submit);
       if (status < 0) {
          wddm_log_failure("SubmitCommand", status, count);
          mesa_loge("WDDM submit/fence failed: 0x%lx, IB count=%u", status, count);
+         wddm_check_status(dev);
          return vk_device_set_lost(&dev->vk, "WDDM submit/fence failed: 0x%lx", status);
       }
       if (split && trace) {
@@ -1300,8 +1409,10 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
                             first, entries->size(), (unsigned long long)submit.Commands,
                             submit.CommandLength / 4, (unsigned long long)value,
                             (unsigned long)marker_status);
-         if (marker_status < 0)
+         if (marker_status < 0) {
+            wddm_check_status(dev);
             return vk_device_set_lost(&dev->vk, "WDDM IB diagnostic marker failed");
+         }
          const uint64_t deadline = os_time_get_nano() + 8000000000ull;
          VkResult result = wddm_sync_wait(&dev->vk, &completion->base, value,
                                           VK_SYNC_WAIT_COMPLETE, deadline);
@@ -1312,31 +1423,40 @@ wddm_queue_submit(struct tu_queue *queue, void *submission,
       }
       first += count;
    }
-   for (uint32_t i = 0; i <= signal_count; i++) {
-      auto sync = i < signal_count ? (struct wddm_sync *)signals[i].sync : completion;
-      UINT64 value = i < signal_count ?
-         ((sync->base.flags & VK_SYNC_IS_TIMELINE) ? signals[i].signal_value : sync->target) :
-         final_fence;
-      if (trace)
-         wddm_log_diagnostic("  signal handle=%u counter=%llu target=%llu", sync->handle,
-                            (unsigned long long)*sync->cpu, (unsigned long long)value);
+   for (uint32_t first = 0; first <= signal_count;) {
+      const uint32_t batch = trace ? 1 : signal_count + 1;
+      for (uint32_t i = 0; i < batch; i++) {
+         const uint32_t index = first + i;
+         auto sync = index < signal_count ? (struct wddm_sync *)signals[index].sync : completion;
+         handles[i] = sync->handle;
+         values[i] = index < signal_count ?
+            ((sync->base.flags & VK_SYNC_IS_TIMELINE) ? signals[index].signal_value : sync->target) :
+            final_fence;
+         if (trace)
+            wddm_log_diagnostic("  signal handle=%u counter=%llu target=%llu", sync->handle,
+                               (unsigned long long)*sync->cpu, (unsigned long long)values[i]);
+      }
       D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {};
       signal.BroadcastContextCount = 1;
       signal.BroadcastContextArray = &queue->msm_queue_id;
-      signal.Flags.AllowFenceRewind = i < signal_count;
-      signal.ObjectCount = 1;
-      signal.ObjectHandleArray = &sync->handle;
-      signal.MonitoredFenceValueArray = &value;
+      signal.Flags.AllowFenceRewind = first < signal_count;
+      signal.ObjectCount = batch;
+      signal.ObjectHandleArray = handles;
+      signal.MonitoredFenceValueArray = values;
       NTSTATUS status = D3DKMTSignalSynchronizationObjectFromGpu2(&signal);
       if (status < 0) {
-         wddm_log_failure("SignalSynchronizationObjectFromGpu2", status, i);
+         wddm_log_failure("SignalSynchronizationObjectFromGpu2", status, first);
+         wddm_check_status(dev);
          return vk_device_set_lost(&dev->vk, "WDDM GPU signal failed");
       }
+      first += batch;
    }
    queue->gfx_timepoint = final_fence;
    queue->fence = (uint32_t)queue->gfx_timepoint;
    wddm_collect_retired(dev);
-   return wddm_check_status(dev);
+   if (unlikely(*completion->cpu == UINT64_MAX))
+      return wddm_check_status(dev);
+   return VK_SUCCESS;
 }
 
 static VkResult wddm_queue_wait(struct tu_queue *queue, uint32_t fence, uint64_t timeout)

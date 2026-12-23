@@ -73,3 +73,16 @@ Local ARM64, ARM64EC and x64 tests loaded the same experimental ARM64X ICD,
 checked 256 compute results and read back a 256 by 256 triangle. The hidden
 window swapchain test checked successful presentation calls. Visible output,
 games, long runs and Vulkan conformance remain unverified.
+
+
+## December 23, 2026 backends
+
+Both builds disable Adreno 690 LRZ feedback, fast clear and direction tracking, and default to `TU_A690_DRAW_SYNC=false`. The shader fixes include Akisaira’s [constant-load fix](https://github.com/gaokun3-dev/mesa/commit/eca2f80c) and [typed zero for undefined ir3 phi sources](https://github.com/gaokun3-dev/mesa/commit/40266521). Win32 WSI now propagates fence wait failures, skips failed frames, skips presentation after GetBuffer fails and synchronizes swapchain status under the acquire mutex. GSL preserves finite timeouts, checks ring waits against a five-second internal deadline and statically initializes the ring mutex. WDDM includes Bridge Cut #1 submission optimizations and swap-pop BO retirement with KMT destruction outside the retirement lock.
+
+AC-powered SC8280XP / Adreno 690 results:
+
+- 3DMark Steel Nomad Light Vulkan scored **1,009–1,030**, up to about **87%** of Qualcomm Vulkan 1.1 (**1,187**). With WDDM and `TU_A690_COMPUTE_WFI=0`, runs scored **1,024–1,027**.
+- AnTuTu v12.0.4 in MuMu scored **1,330,974 total / 261,654 GPU / 239,621–246,644 UX** versus Qualcomm native **~1,338,000 / 293,114 / 206,388**.
+- LuDaShi in MuMu scored **2,027,778–2,051,570 total / 1,458,787–1,481,437 GPU**.
+
+Try `TU_DEBUG=gmem` for low-draw-count 2D or H5 games in Android emulators. For heavy mixed compute and graphics workloads, WDDM users can try `TU_A690_COMPUTE_WFI=0`. WDDM defaults to `true` and GSL always retains the post-dispatch wait.

@@ -128,7 +128,6 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                        sizeof(device->compiler_options));
    {
       const char *ep_ps = getenv("TU_EARLY_PREAMBLE_PS");
-      const char *ep_all = getenv("TU_EARLY_PREAMBLE");
       const char *t128 = getenv("TU_FORCE_THREAD128");
       const char *csdim = getenv("TU_CS_DIM_AUTO");
       bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
@@ -1743,6 +1742,7 @@ tu_physical_device_init(struct tu_physical_device *device,
                         struct tu_instance *instance)
 {
    VkResult result = VK_SUCCESS;
+   bool external_memory = false;
 
    const char *fd_name = fd_dev_name(&device->dev_id);
    if (!fd_name) {
@@ -1897,7 +1897,6 @@ tu_physical_device_init(struct tu_physical_device *device,
     * types are HOST_VISIBLE. However, certain apps may unconditionally
     * expect us having non-HOST_VISIBLE memory.
     */
-   bool external_memory = false;
 #ifdef TU_HAS_WDDM
    external_memory = debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false);
 #endif
@@ -4847,10 +4846,10 @@ tu_SetDebugUtilsObjectNameEXT(
    VkDevice device,
    const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
 {
-   UNUSED VK_FROM_HANDLE(tu_device, dev, device);
    VkResult result = vk_common_SetDebugUtilsObjectNameEXT(device, pNameInfo);
 
 #ifdef HAVE_PERFETTO
+   VK_FROM_HANDLE(tu_device, dev, device);
    if (result == VK_SUCCESS)
       tu_perfetto_set_debug_utils_object_name(dev, pNameInfo);
 #endif
