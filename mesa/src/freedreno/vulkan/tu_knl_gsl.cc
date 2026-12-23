@@ -615,10 +615,10 @@ abs_ns_to_rel_ms(uint64_t abs_timeout_ns)
 {
    if (abs_timeout_ns == UINT64_MAX)
       return 0xFFFFFFFFu; /* GSL_TIMEOUT_INFINITE */
-   int64_t now = os_time_get_nano();
-   if ((int64_t)abs_timeout_ns <= now)
+   uint64_t now = os_time_get_nano();
+   if (abs_timeout_ns <= now)
       return 0;
-   uint64_t diff_ms = (abs_timeout_ns - (uint64_t)now + 999999ull) / 1000000ull;
+   uint64_t diff_ms = 1 + (abs_timeout_ns - now - 1) / 1000000ull;
    if (diff_ms > 0xFFFFFFFEull)
       return 0xFFFFFFFEu;
    return (uint32_t)diff_ms;
@@ -639,7 +639,6 @@ struct gsl_ib_ring {
    uint64_t gpuaddr;
    uint64_t size;
    uint64_t offset;
-   uint32_t wrap_ts;
    uint32_t last_ts;
    mtx_t wait_mtx;
    bool wait_mtx_inited;
@@ -650,19 +649,14 @@ struct gsl_ib_ring {
 
 #define GSL_MAX_RINGS 64
 static struct gsl_ib_ring g_ib_rings[GSL_MAX_RINGS];
-static mtx_t g_ring_mtx;
-static bool g_ring_mtx_inited = false;
+static SRWLOCK g_ring_mtx = SRWLOCK_INIT;
 
 static struct gsl_ib_ring *
 gsl_get_ring(uint32_t ctx_id)
 {
    if (ctx_id == 0)
       return NULL;
-   if (!g_ring_mtx_inited) {
-      mtx_init(&g_ring_mtx, mtx_plain);
-      g_ring_mtx_inited = true;
-   }
-   mtx_lock(&g_ring_mtx);
+   AcquireSRWLockExclusive(&g_ring_mtx);
    struct gsl_ib_ring *found = NULL;
    struct gsl_ib_ring *empty = NULL;
    for (int i = 0; i < GSL_MAX_RINGS; i++) {
@@ -675,7 +669,10 @@ gsl_get_ring(uint32_t ctx_id)
    }
    if (!found && empty) {
       if (!empty->wait_mtx_inited) {
-         mtx_init(&empty->wait_mtx, mtx_plain);
+         if (mtx_init(&empty->wait_mtx, mtx_plain) != thrd_success) {
+            ReleaseSRWLockExclusive(&g_ring_mtx);
+            return NULL;
+         }
          empty->wait_mtx_inited = true;
       }
       empty->priv = NULL;
@@ -685,7 +682,6 @@ gsl_get_ring(uint32_t ctx_id)
       empty->gpuaddr = 0;
       empty->size = 0;
       empty->offset = 0;
-      empty->wrap_ts = 0;
       empty->last_ts = 0;
       empty->syncobj_ready = false;
       __atomic_store_n(&empty->has_submitted, false, __ATOMIC_RELEASE);
@@ -693,7 +689,7 @@ gsl_get_ring(uint32_t ctx_id)
       __atomic_store_n(&empty->ctx_id, ctx_id, __ATOMIC_RELEASE);
       found = empty;
    }
-   mtx_unlock(&g_ring_mtx);
+   ReleaseSRWLockExclusive(&g_ring_mtx);
    return found;
 }
 
@@ -712,7 +708,9 @@ gsl_wait_ts_ctx(struct gsl_ib_ring *ring, uint32_t ctx_id, uint32_t ts, uint64_t
       return VK_SUCCESS;
    if (!ring)
       ring = gsl_get_ring(ctx_id);
-   if (!ring || !__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
+   if (!ring)
+      return VK_ERROR_DEVICE_LOST;
+   if (!__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
       return VK_SUCCESS;
 
    /* Lock-free fast path: already observed retired_ts >= ts */
@@ -720,105 +718,60 @@ gsl_wait_ts_ctx(struct gsl_ib_ring *ring, uint32_t ctx_id, uint32_t ts, uint64_t
    if (ret != 0 && (int32_t)(ts - ret) <= 0)
       return VK_SUCCESS;
 
-   mtx_lock(&ring->wait_mtx);
-
-   /* Re-check under lock (context may have retired or closed while waiting) */
-   if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
-      mtx_unlock(&ring->wait_mtx);
-      return VK_SUCCESS;
-   }
-   ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
-   if (ret != 0 && (int32_t)(ts - ret) <= 0) {
-      mtx_unlock(&ring->wait_mtx);
-      return VK_SUCCESS;
-   }
-
-   /* Fast non-blocking check ONLY after [ctx+0x30] syncobj is initialized */
-   if (ring->syncobj_ready &&
-       g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
-      gsl_ring_mark_retired_locked(ring, ts);
-      mtx_unlock(&ring->wait_mtx);
-      return VK_SUCCESS;
-   }
-
-   uint32_t ms = abs_ns_to_rel_ms(abs_timeout_ns);
-   if (ms == 0) {
-      mtx_unlock(&ring->wait_mtx);
-      return VK_TIMEOUT;
-   }
-
-   /*
-    * In Qualcomm's Windows libgsluser.dll, gsl_command_waittimestamp only uses
-    * the hardware-interrupt kernel wait (D3DKMTWaitForSynchronizationObjectFromCpu)
-    * when timeout_ms == 0xFFFFFFFF (GSL_TIMEOUT_INFINITE). Any finite timeout
-    * falls back to a Sleep(1) polling loop (~15.6ms Windows timer granularity!).
-    * Also, the first 0xFFFFFFFF wait initializes [ctx+0x30] safely.
-    */
-   if (ms == 0xFFFFFFFFu || ms >= 500u || !ring->syncobj_ready) {
-      gsl_trace("wait_ts START ctx=%u ts=%u ms=%u", ctx_id, ts, ms);
-      int64_t wt0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
-      int32_t rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0xFFFFFFFFu);
-      if (wt0) {
-         __atomic_fetch_add(&g_stat_wait_calls, 1, __ATOMIC_RELAXED);
-         __atomic_fetch_add(&g_stat_wait_ns, (uint64_t)(os_time_get_nano() - wt0), __ATOMIC_RELAXED);
-      }
-      gsl_trace("wait_ts END   ctx=%u ts=%u rc=%d", ctx_id, ts, rc);
-      if (rc == 0) {
-         ring->syncobj_ready = true;
-         gsl_ring_mark_retired_locked(ring, ts);
-      }
-      mtx_unlock(&ring->wait_mtx);
-      return (rc == 0) ? VK_SUCCESS : VK_TIMEOUT;
-   }
-
-   mtx_unlock(&ring->wait_mtx);
-
-   int64_t sp0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
-   for (int iter = 0;; iter++) {
-      mtx_lock(&ring->wait_mtx);
-      if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
+   const bool infinite = abs_timeout_ns == UINT64_MAX;
+   int64_t start = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
+   VkResult result = VK_TIMEOUT;
+   for (unsigned iter = 0;; iter++) {
+      /* A finite wait must not block behind a kernel wait on this context. */
+      int locked = infinite ? mtx_lock(&ring->wait_mtx) : mtx_trylock(&ring->wait_mtx);
+      if (locked == thrd_success) {
+         ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
+         if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
+            result = VK_ERROR_DEVICE_LOST;
+         } else if (ret != 0 && (int32_t)(ts - ret) <= 0) {
+            result = VK_SUCCESS;
+         } else {
+            /* Only an explicitly infinite deadline may use GSL's interrupt
+             * wait. Use a short first slice before polling a warm syncobj.
+             */
+            int32_t rc = -1;
+            if (ring->syncobj_ready)
+               rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0);
+            if (rc != 0 && (infinite || (!ring->syncobj_ready &&
+                                         abs_ns_to_rel_ms(abs_timeout_ns) > 0))) {
+               uint32_t slice = infinite ? UINT32_MAX : 1u;
+               gsl_trace("wait_ts START ctx=%u ts=%u ms=%u", ctx_id, ts, slice);
+               rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, slice);
+               gsl_trace("wait_ts END   ctx=%u ts=%u rc=%d", ctx_id, ts, rc);
+            }
+            if (rc == 0) {
+               ring->syncobj_ready = true;
+               gsl_ring_mark_retired_locked(ring, ts);
+               result = VK_SUCCESS;
+            } else if (infinite) {
+               result = VK_ERROR_DEVICE_LOST;
+            }
+         }
          mtx_unlock(&ring->wait_mtx);
-         if (sp0) {
-            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-         }
-         return VK_SUCCESS;
+      } else if (locked != thrd_busy) {
+         result = VK_ERROR_DEVICE_LOST;
       }
-      ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
-      if (ret != 0 && (int32_t)(ts - ret) <= 0) {
-         mtx_unlock(&ring->wait_mtx);
-         if (sp0) {
-            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-         }
-         return VK_SUCCESS;
-      }
-      if (ring->syncobj_ready &&
-          g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
-         gsl_ring_mark_retired_locked(ring, ts);
-         mtx_unlock(&ring->wait_mtx);
-         if (sp0) {
-            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-         }
-         return VK_SUCCESS;
-      }
-      mtx_unlock(&ring->wait_mtx);
 
-      if (os_time_get_nano() >= (int64_t)abs_timeout_ns) {
-         if (sp0) {
-            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-         }
-         return VK_TIMEOUT;
-      }
+      if (result != VK_TIMEOUT || (uint64_t)os_time_get_nano() >= abs_timeout_ns)
+         break;
       if (iter < 64)
          YieldProcessor();
-      else if (iter < 256)
+      else if (iter < 256 || abs_ns_to_rel_ms(abs_timeout_ns) <= 1)
          SwitchToThread();
       else
          Sleep(1);
    }
+   if (start) {
+      __atomic_fetch_add(infinite ? &g_stat_wait_calls : &g_stat_spin_calls, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add(infinite ? &g_stat_wait_ns : &g_stat_spin_ns,
+                         (uint64_t)(os_time_get_nano() - start), __ATOMIC_RELAXED);
+   }
+   return result;
 }
 
 static VkResult
@@ -923,16 +876,26 @@ vk_gsl_sync_wait_many(struct vk_device *device, uint32_t wait_count,
    if (wait_flags & VK_SYNC_WAIT_PENDING)
       return VK_SUCCESS;
 
-   if (wait_flags & VK_SYNC_WAIT_ANY) {
-      for (;;) {
+   if (wait_count && (wait_flags & VK_SYNC_WAIT_ANY)) {
+      for (uint32_t next = 0;; next = (next + 1) % wait_count) {
          for (uint32_t i = 0; i < wait_count; i++) {
             struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
-            if (gsl_syncobj_wait(&s->syncobj, 0) == VK_SUCCESS)
-               return VK_SUCCESS;
+            VkResult result = gsl_syncobj_wait(&s->syncobj, 0);
+            if (result != VK_TIMEOUT)
+               return result;
          }
          if (abs_ns_to_rel_ms(abs_timeout_ns) == 0)
             return VK_TIMEOUT;
-         Sleep(1);
+         /* Cold contexts need a nonzero first wait. Rotate the bounded
+          * slice so one pending fence cannot starve the other contexts.
+          */
+         uint64_t slice = MIN2(abs_timeout_ns, (uint64_t)os_time_get_nano() + 1000000ull);
+         struct vk_gsl_syncobj *s = container_of(waits[next].sync, struct vk_gsl_syncobj, vk);
+         VkResult result = gsl_syncobj_wait(&s->syncobj, slice);
+         if (result != VK_TIMEOUT)
+            return result;
+         if ((uint64_t)os_time_get_nano() < slice)
+            Sleep(1);
       }
    } else {
       for (uint32_t i = 0; i < wait_count; i++) {
@@ -999,17 +962,41 @@ gsl_device_check_status(struct tu_device *dev)
    return VK_SUCCESS;
 }
 
-static bool
+/* A staging allocation cannot be reused until its newest IB has retired.
+ * Bound internal waits even when the application submitted without a fence.
+ */
+static VkResult
+gsl_ring_wait_idle(struct gsl_ib_ring *ring)
+{
+   if (!ring->offset)
+      return VK_SUCCESS;
+   /* A populated ring must have a real completion timestamp. */
+   if (!ring->last_ts || ring->last_ts == UINT32_MAX ||
+       !__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
+      return VK_ERROR_DEVICE_LOST;
+   return gsl_wait_ts_ctx(ring, ring->ctx_id, ring->last_ts,
+                          os_time_get_absolute_timeout(5000000000ull));
+}
+
+static VkResult
 gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
 {
    uint64_t want = min_size < (2ull << 20) ? (2ull << 20) : align64(min_size * 2, 0x10000);
-   if (ring->memdesc && ring->size >= min_size)
-      return true;
-
-   /* Wait for any previous IB1 in old ring before freeing */
    if (ring->memdesc) {
-      if (ring->last_ts)
-         gsl_wait_ts_ctx(ring, ring->ctx_id, ring->last_ts, UINT64_MAX);
+      if (min_size <= ring->size - ring->offset)
+         return VK_SUCCESS;
+
+      /* Wrapping and growing both invalidate the previous cycle. Wait for
+       * its newest submission before changing the cursor or allocation.
+       */
+      VkResult result = gsl_ring_wait_idle(ring);
+      if (result != VK_SUCCESS)
+         return result;
+      if (min_size <= ring->size) {
+         ring->offset = 0;
+         return VK_SUCCESS;
+      }
+
       g_gsl.memory_free_pure(ring->memdesc);
       free(ring->memdesc);
       free(ring->handle_ptr);
@@ -1021,7 +1008,6 @@ gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
       ring->gpuaddr = 0;
       ring->size = 0;
       ring->offset = 0;
-      ring->wrap_ts = 0;
       ring->last_ts = 0;
    }
 
@@ -1032,7 +1018,7 @@ gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
       free(priv);
       free(out_handle);
       free(memdesc);
-      return false;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
    uint32_t priv_size = 0x130;
@@ -1063,7 +1049,7 @@ gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
       free(priv);
       free(out_handle);
       free(memdesc);
-      return false;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
    void *hostptr = NULL;
@@ -1078,9 +1064,8 @@ gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
    ring->gpuaddr = gpuaddr;
    ring->size = want;
    ring->offset = 0;
-   ring->wrap_ts = 0;
    ring->last_ts = 0;
-   return true;
+   return VK_SUCCESS;
 }
 
 static void
@@ -1088,9 +1073,17 @@ gsl_free_ring_and_destroy_ctx(uint32_t ctx_id)
 {
    struct gsl_ib_ring *ring = gsl_get_ring(ctx_id);
    if (ring) {
-      if (ring->last_ts)
-         gsl_wait_ts_ctx(ring, ctx_id, ring->last_ts, UINT64_MAX);
+      VkResult result = gsl_ring_wait_idle(ring);
       mtx_lock(&ring->wait_mtx);
+      /* If retirement failed, tear down the context before releasing its
+       * staging allocation. Never recycle the slot if teardown also fails.
+       */
+      if (g_gsl.context_destroy(g_gsl.devhandle, ctx_id) != 0 &&
+          result != VK_SUCCESS) {
+         mesa_loge("turnip-gsl: retaining live staging ring for ctx=%u", ctx_id);
+         mtx_unlock(&ring->wait_mtx);
+         return;
+      }
       if (ring->memdesc) {
          g_gsl.memory_free_pure(ring->memdesc);
          free(ring->memdesc);
@@ -1103,15 +1096,15 @@ gsl_free_ring_and_destroy_ctx(uint32_t ctx_id)
          ring->gpuaddr = 0;
          ring->size = 0;
          ring->offset = 0;
-         ring->wrap_ts = 0;
          ring->last_ts = 0;
       }
       ring->syncobj_ready = false;
       __atomic_store_n(&ring->has_submitted, false, __ATOMIC_RELEASE);
       __atomic_store_n(&ring->retired_ts, 0u, __ATOMIC_RELEASE);
+      AcquireSRWLockExclusive(&g_ring_mtx);
       __atomic_store_n(&ring->ctx_id, 0u, __ATOMIC_RELEASE);
-      g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
       mtx_unlock(&ring->wait_mtx);
+      ReleaseSRWLockExclusive(&g_ring_mtx);
    } else {
       g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
    }
@@ -1129,7 +1122,10 @@ gsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
       mesa_loge("turnip-gsl: gsl_context_create failed");
       return -1;
    }
-   gsl_get_ring(ctx);
+   if (!gsl_get_ring(ctx)) {
+      g_gsl.context_destroy(g_gsl.devhandle, ctx);
+      return -1;
+   }
    queue->msm_queue_id = ctx;
    queue->fence = 0;
    return 0;
@@ -1413,7 +1409,8 @@ gsl_queue_submit(struct tu_queue *queue, void *_submit,
       struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
       if (s->syncobj.state == GSL_SYNCOBJ_STATE_TS) {
          if (num_entries == 0 || s->syncobj.queue != queue) {
-            gsl_syncobj_wait(&s->syncobj, UINT64_MAX);
+            if (gsl_syncobj_wait(&s->syncobj, UINT64_MAX) != VK_SUCCESS)
+               return vk_device_set_lost(&queue->device->vk, "GSL submit dependency failed");
          }
       }
    }
@@ -1523,21 +1520,13 @@ gsl_queue_submit(struct tu_queue *queue, void *_submit,
        * without preemption boundaries splitting a render pass.
        */
       struct gsl_ib_ring *ring = gsl_get_ring(queue->msm_queue_id);
-      if (!ring || !gsl_ring_ensure(ring, total_size)) {
-         return vk_device_set_lost(&queue->device->vk,
-                                   "gsl staging IB1 ring allocation failed (size=%llu)",
-                                   (unsigned long long)total_size);
-      }
-
-      if (ring->offset + total_size > ring->size) {
-         /* Wait for the newest submission of the previous ring cycle, not the
-          * first one: the first timestamp only proves the oldest IB finished,
-          * while this write overwrites the whole ring from offset 0. */
-         if (ring->last_ts)
-            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->last_ts, UINT64_MAX);
-         ring->wrap_ts = ring->last_ts;
-         ring->offset = 0;
-      }
+      if (!ring)
+         return vk_device_set_lost(&queue->device->vk, "GSL staging ring unavailable");
+      VkResult result = gsl_ring_ensure(ring, total_size);
+      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+         return vk_error(queue->device, result);
+      if (result != VK_SUCCESS)
+         return vk_device_set_lost(&queue->device->vk, "GSL staging ring wait failed (%d)", result);
 
       int64_t ct0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
       uint64_t dst_off = ring->offset;
@@ -1587,8 +1576,6 @@ gsl_queue_submit(struct tu_queue *queue, void *_submit,
 
       ring->offset = align64(dst_off + total_size, 64);
       ring->last_ts = timestamp;
-      if (ring->wrap_ts == 0)
-         ring->wrap_ts = timestamp;
    }
 
    struct gsl_ib_ring *sub_ring = gsl_get_ring(queue->msm_queue_id);
@@ -1610,11 +1597,11 @@ gsl_queue_submit(struct tu_queue *queue, void *_submit,
 static VkResult
 gsl_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
 {
-   uint64_t abs_ns = (timeout_ns == 0)
-                        ? 0
-                        : ((timeout_ns == UINT64_MAX)
-                              ? UINT64_MAX
-                              : (uint64_t)os_time_get_nano() + timeout_ns);
+   uint64_t abs_ns = timeout_ns;
+   if (timeout_ns && timeout_ns != UINT64_MAX) {
+      uint64_t now = os_time_get_nano();
+      abs_ns = now + MIN2(timeout_ns, UINT64_MAX - 1 - now);
+   }
    return gsl_wait_ts(queue, fence, abs_ns);
 }
 

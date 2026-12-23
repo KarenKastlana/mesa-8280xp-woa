@@ -1,6 +1,6 @@
 # 给骁龙 8cx Gen 3 用的 Mesa Turnip 显卡驱动
 
-[下载 GSL 正式版（Latest）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261222) · [WDDM 实验预发行版（`wddm` 分支）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261222) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
+[下载 GSL 正式版（Latest）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261223) · [WDDM 实验预发行版（`wddm` 分支）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261223) · [English](README.md) · [文档目录](docs/README.md) · [构建指南](docs/BUILD.md) · [验证记录](docs/EVIDENCE_INDEX.md)
 
 **游戏提示需要 Vulkan 1.3，或者模拟器能打开却花屏、偏色？可以试试 Turnip。** 这个项目适用于搭载骁龙 8cx Gen 3（SC8280XP、Adreno 690）的 Windows 11 ARM 电脑。
 
@@ -9,6 +9,18 @@
 ![同一台 Adreno 690 设备上，高通原厂支持 Vulkan 1.1，微软兼容包支持 1.2，Mesa Turnip 支持 1.3。](docs/vulkan-zh.svg)
 
 以我们的华为 MateBook E Go 为例，如果软件要求 Vulkan 1.3，高通原厂驱动和微软兼容包提供的版本都不够，Turnip 能满足这项要求。**版本提高能让软件用上更多图形功能，实际帧率和画面还要看具体应用。**
+
+## 2026-12-23 发布
+
+两版均关闭 Adreno 690 的 LRZ 反馈、快速清除和方向跟踪，默认 `TU_A690_DRAW_SYNC=false`。着色器修复来自 Akisaira 的[常量加载修复](https://github.com/gaokun3-dev/mesa/commit/eca2f80c)与 [ir3 未定义 phi 源的带类型零值修复](https://github.com/gaokun3-dev/mesa/commit/40266521)。Win32 WSI 传播 fence 等待错误，跳过失败帧，在 GetBuffer 失败后跳过 Present，并在 acquire mutex 下同步交换链状态。GSL 保留有限超时，检查使用五秒内部期限的环形缓冲区等待，并静态初始化环形缓冲区锁。WDDM 包含 Bridge Cut #1 提交优化和交换移除式 BO 回收，在回收锁外执行 KMT 销毁。
+
+SC8280XP / Adreno 690 接电实测：
+
+- 3DMark Steel Nomad Light Vulkan 为 **1,009–1,030**，最高约为高通 Vulkan 1.1（**1,187**）的 **87%**。WDDM 设置 `TU_A690_COMPUTE_WFI=0` 时为 **1,024–1,027**。
+- MuMu 安兔兔 v12.0.4 为 **1,330,974 总分 / 261,654 GPU / 239,621–246,644 UX**，高通原生为 **约 1,338,000 / 293,114 / 206,388**。
+- MuMu 鲁大师为 **2,027,778–2,051,570 总分 / 1,458,787–1,481,437 GPU**。
+
+安卓模拟器中绘制调用较少的 2D 或 H5 游戏可试用 `TU_DEBUG=gmem`。计算和图形混合重负载可在 WDDM 下试用 `TU_A690_COMPUTE_WFI=0`，默认值为 `true`。GSL 始终保留计算分派后的等待。
 
 ## 我的软件能受益吗？
 
@@ -28,7 +40,7 @@
 - **12 月 20 日 r2 性能基线**：保留修复 MuMu 偶发棋盘格花屏的 `TU_A690_DRAW_SYNC`（默认开启，无需额外环境变量），并将强制颜色缓存清理限定在含有效颜色附件的 Render Pass 内，同机 3DMark Steel Nomad Light 帧率提升 **+5.76%**（`6.953` → `7.354 FPS`）。
 - **WDDM 实验预发行版**：基于 [`wddm` 分支](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm)（高通 QCT 4.49 直连，`-Backend wddm`）构建，包含上述全部 A690 修复、多线程 BO 回收修复、按需开启的 PM4 黑匣子日志（`TU_WDDM_FAILURE_LOG`），以及 Win32 外部时间线信号量与零中转直连共享 D3D12 2D 纹理导入（`TU_WDDM_EXTERNAL_SEMAPHORE=1`、`TU_WDDM_EXTERNAL_MEMORY=1`）。部分游戏/模拟器中 WDDM 帧率表现可能优于 GSL，欢迎按需对比测试。
 
-1. 前往 [Releases 页面](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) 下载 `mesa-turnip-26.3.1-8280xp-arm64x-20261222.zip`（GSL 正式版）或 `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261222.zip`（WDDM 实验版），完整解压。
+1. 前往 [Releases 页面](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) 下载 `mesa-turnip-26.3.1-8280xp-arm64x-20261223.zip`（GSL 正式版）或 `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261223.zip`（WDDM 实验版），完整解压。
 2. 退出要测试的程序，把它的 **EXE 文件**拖到 `turnip\vulkan\run-with-turnip.cmd` 上。
 3. 在程序的 Vulkan 设备信息中查看 GPU 名称。测试机显示 **Turnip Adreno (TM) 690**，Vulkan 版本为 **1.3.363**。
 

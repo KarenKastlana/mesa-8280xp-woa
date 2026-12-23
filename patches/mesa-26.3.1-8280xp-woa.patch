@@ -1566,7 +1566,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_gsl.cc b/src/freedreno/vulkan/tu_knl_gs
 new file mode 100644
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_gsl.cc
-@@ -0,0 +1,1778 @@
+@@ -0,0 +1,1765 @@
 +/*
 + * Windows WDDM libgsluser.dll (Qualcomm GSL) backend for Mesa Turnip (Adreno 6xx)
 + * SPDX-License-Identifier: MIT
@@ -2184,10 +2184,10 @@ new file mode 100644
 +{
 +   if (abs_timeout_ns == UINT64_MAX)
 +      return 0xFFFFFFFFu; /* GSL_TIMEOUT_INFINITE */
-+   int64_t now = os_time_get_nano();
-+   if ((int64_t)abs_timeout_ns <= now)
++   uint64_t now = os_time_get_nano();
++   if (abs_timeout_ns <= now)
 +      return 0;
-+   uint64_t diff_ms = (abs_timeout_ns - (uint64_t)now + 999999ull) / 1000000ull;
++   uint64_t diff_ms = 1 + (abs_timeout_ns - now - 1) / 1000000ull;
 +   if (diff_ms > 0xFFFFFFFEull)
 +      return 0xFFFFFFFEu;
 +   return (uint32_t)diff_ms;
@@ -2208,7 +2208,6 @@ new file mode 100644
 +   uint64_t gpuaddr;
 +   uint64_t size;
 +   uint64_t offset;
-+   uint32_t wrap_ts;
 +   uint32_t last_ts;
 +   mtx_t wait_mtx;
 +   bool wait_mtx_inited;
@@ -2219,19 +2218,14 @@ new file mode 100644
 +
 +#define GSL_MAX_RINGS 64
 +static struct gsl_ib_ring g_ib_rings[GSL_MAX_RINGS];
-+static mtx_t g_ring_mtx;
-+static bool g_ring_mtx_inited = false;
++static SRWLOCK g_ring_mtx = SRWLOCK_INIT;
 +
 +static struct gsl_ib_ring *
 +gsl_get_ring(uint32_t ctx_id)
 +{
 +   if (ctx_id == 0)
 +      return NULL;
-+   if (!g_ring_mtx_inited) {
-+      mtx_init(&g_ring_mtx, mtx_plain);
-+      g_ring_mtx_inited = true;
-+   }
-+   mtx_lock(&g_ring_mtx);
++   AcquireSRWLockExclusive(&g_ring_mtx);
 +   struct gsl_ib_ring *found = NULL;
 +   struct gsl_ib_ring *empty = NULL;
 +   for (int i = 0; i < GSL_MAX_RINGS; i++) {
@@ -2244,7 +2238,10 @@ new file mode 100644
 +   }
 +   if (!found && empty) {
 +      if (!empty->wait_mtx_inited) {
-+         mtx_init(&empty->wait_mtx, mtx_plain);
++         if (mtx_init(&empty->wait_mtx, mtx_plain) != thrd_success) {
++            ReleaseSRWLockExclusive(&g_ring_mtx);
++            return NULL;
++         }
 +         empty->wait_mtx_inited = true;
 +      }
 +      empty->priv = NULL;
@@ -2254,7 +2251,6 @@ new file mode 100644
 +      empty->gpuaddr = 0;
 +      empty->size = 0;
 +      empty->offset = 0;
-+      empty->wrap_ts = 0;
 +      empty->last_ts = 0;
 +      empty->syncobj_ready = false;
 +      __atomic_store_n(&empty->has_submitted, false, __ATOMIC_RELEASE);
@@ -2262,7 +2258,7 @@ new file mode 100644
 +      __atomic_store_n(&empty->ctx_id, ctx_id, __ATOMIC_RELEASE);
 +      found = empty;
 +   }
-+   mtx_unlock(&g_ring_mtx);
++   ReleaseSRWLockExclusive(&g_ring_mtx);
 +   return found;
 +}
 +
@@ -2281,7 +2277,9 @@ new file mode 100644
 +      return VK_SUCCESS;
 +   if (!ring)
 +      ring = gsl_get_ring(ctx_id);
-+   if (!ring || !__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
++   if (!ring)
++      return VK_ERROR_DEVICE_LOST;
++   if (!__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
 +      return VK_SUCCESS;
 +
 +   /* Lock-free fast path: already observed retired_ts >= ts */
@@ -2289,105 +2287,60 @@ new file mode 100644
 +   if (ret != 0 && (int32_t)(ts - ret) <= 0)
 +      return VK_SUCCESS;
 +
-+   mtx_lock(&ring->wait_mtx);
-+
-+   /* Re-check under lock (context may have retired or closed while waiting) */
-+   if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
-+      mtx_unlock(&ring->wait_mtx);
-+      return VK_SUCCESS;
-+   }
-+   ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
-+   if (ret != 0 && (int32_t)(ts - ret) <= 0) {
-+      mtx_unlock(&ring->wait_mtx);
-+      return VK_SUCCESS;
-+   }
-+
-+   /* Fast non-blocking check ONLY after [ctx+0x30] syncobj is initialized */
-+   if (ring->syncobj_ready &&
-+       g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
-+      gsl_ring_mark_retired_locked(ring, ts);
-+      mtx_unlock(&ring->wait_mtx);
-+      return VK_SUCCESS;
-+   }
-+
-+   uint32_t ms = abs_ns_to_rel_ms(abs_timeout_ns);
-+   if (ms == 0) {
-+      mtx_unlock(&ring->wait_mtx);
-+      return VK_TIMEOUT;
-+   }
-+
-+   /*
-+    * In Qualcomm's Windows libgsluser.dll, gsl_command_waittimestamp only uses
-+    * the hardware-interrupt kernel wait (D3DKMTWaitForSynchronizationObjectFromCpu)
-+    * when timeout_ms == 0xFFFFFFFF (GSL_TIMEOUT_INFINITE). Any finite timeout
-+    * falls back to a Sleep(1) polling loop (~15.6ms Windows timer granularity!).
-+    * Also, the first 0xFFFFFFFF wait initializes [ctx+0x30] safely.
-+    */
-+   if (ms == 0xFFFFFFFFu || ms >= 500u || !ring->syncobj_ready) {
-+      gsl_trace("wait_ts START ctx=%u ts=%u ms=%u", ctx_id, ts, ms);
-+      int64_t wt0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
-+      int32_t rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0xFFFFFFFFu);
-+      if (wt0) {
-+         __atomic_fetch_add(&g_stat_wait_calls, 1, __ATOMIC_RELAXED);
-+         __atomic_fetch_add(&g_stat_wait_ns, (uint64_t)(os_time_get_nano() - wt0), __ATOMIC_RELAXED);
-+      }
-+      gsl_trace("wait_ts END   ctx=%u ts=%u rc=%d", ctx_id, ts, rc);
-+      if (rc == 0) {
-+         ring->syncobj_ready = true;
-+         gsl_ring_mark_retired_locked(ring, ts);
-+      }
-+      mtx_unlock(&ring->wait_mtx);
-+      return (rc == 0) ? VK_SUCCESS : VK_TIMEOUT;
-+   }
-+
-+   mtx_unlock(&ring->wait_mtx);
-+
-+   int64_t sp0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
-+   for (int iter = 0;; iter++) {
-+      mtx_lock(&ring->wait_mtx);
-+      if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
++   const bool infinite = abs_timeout_ns == UINT64_MAX;
++   int64_t start = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
++   VkResult result = VK_TIMEOUT;
++   for (unsigned iter = 0;; iter++) {
++      /* A finite wait must not block behind a kernel wait on this context. */
++      int locked = infinite ? mtx_lock(&ring->wait_mtx) : mtx_trylock(&ring->wait_mtx);
++      if (locked == thrd_success) {
++         ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
++         if (__atomic_load_n(&ring->ctx_id, __ATOMIC_ACQUIRE) != ctx_id) {
++            result = VK_ERROR_DEVICE_LOST;
++         } else if (ret != 0 && (int32_t)(ts - ret) <= 0) {
++            result = VK_SUCCESS;
++         } else {
++            /* Only an explicitly infinite deadline may use GSL's interrupt
++             * wait. Use a short first slice before polling a warm syncobj.
++             */
++            int32_t rc = -1;
++            if (ring->syncobj_ready)
++               rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0);
++            if (rc != 0 && (infinite || (!ring->syncobj_ready &&
++                                         abs_ns_to_rel_ms(abs_timeout_ns) > 0))) {
++               uint32_t slice = infinite ? UINT32_MAX : 1u;
++               gsl_trace("wait_ts START ctx=%u ts=%u ms=%u", ctx_id, ts, slice);
++               rc = g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, slice);
++               gsl_trace("wait_ts END   ctx=%u ts=%u rc=%d", ctx_id, ts, rc);
++            }
++            if (rc == 0) {
++               ring->syncobj_ready = true;
++               gsl_ring_mark_retired_locked(ring, ts);
++               result = VK_SUCCESS;
++            } else if (infinite) {
++               result = VK_ERROR_DEVICE_LOST;
++            }
++         }
 +         mtx_unlock(&ring->wait_mtx);
-+         if (sp0) {
-+            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-+            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-+         }
-+         return VK_SUCCESS;
++      } else if (locked != thrd_busy) {
++         result = VK_ERROR_DEVICE_LOST;
 +      }
-+      ret = __atomic_load_n(&ring->retired_ts, __ATOMIC_ACQUIRE);
-+      if (ret != 0 && (int32_t)(ts - ret) <= 0) {
-+         mtx_unlock(&ring->wait_mtx);
-+         if (sp0) {
-+            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-+            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-+         }
-+         return VK_SUCCESS;
-+      }
-+      if (ring->syncobj_ready &&
-+          g_gsl.command_waittimestamp(g_gsl.devhandle, ctx_id, ts, 0) == 0) {
-+         gsl_ring_mark_retired_locked(ring, ts);
-+         mtx_unlock(&ring->wait_mtx);
-+         if (sp0) {
-+            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-+            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-+         }
-+         return VK_SUCCESS;
-+      }
-+      mtx_unlock(&ring->wait_mtx);
 +
-+      if (os_time_get_nano() >= (int64_t)abs_timeout_ns) {
-+         if (sp0) {
-+            __atomic_fetch_add(&g_stat_spin_calls, 1, __ATOMIC_RELAXED);
-+            __atomic_fetch_add(&g_stat_spin_ns, (uint64_t)(os_time_get_nano() - sp0), __ATOMIC_RELAXED);
-+         }
-+         return VK_TIMEOUT;
-+      }
++      if (result != VK_TIMEOUT || (uint64_t)os_time_get_nano() >= abs_timeout_ns)
++         break;
 +      if (iter < 64)
 +         YieldProcessor();
-+      else if (iter < 256)
++      else if (iter < 256 || abs_ns_to_rel_ms(abs_timeout_ns) <= 1)
 +         SwitchToThread();
 +      else
 +         Sleep(1);
 +   }
++   if (start) {
++      __atomic_fetch_add(infinite ? &g_stat_wait_calls : &g_stat_spin_calls, 1, __ATOMIC_RELAXED);
++      __atomic_fetch_add(infinite ? &g_stat_wait_ns : &g_stat_spin_ns,
++                         (uint64_t)(os_time_get_nano() - start), __ATOMIC_RELAXED);
++   }
++   return result;
 +}
 +
 +static VkResult
@@ -2492,16 +2445,26 @@ new file mode 100644
 +   if (wait_flags & VK_SYNC_WAIT_PENDING)
 +      return VK_SUCCESS;
 +
-+   if (wait_flags & VK_SYNC_WAIT_ANY) {
-+      for (;;) {
++   if (wait_count && (wait_flags & VK_SYNC_WAIT_ANY)) {
++      for (uint32_t next = 0;; next = (next + 1) % wait_count) {
 +         for (uint32_t i = 0; i < wait_count; i++) {
 +            struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
-+            if (gsl_syncobj_wait(&s->syncobj, 0) == VK_SUCCESS)
-+               return VK_SUCCESS;
++            VkResult result = gsl_syncobj_wait(&s->syncobj, 0);
++            if (result != VK_TIMEOUT)
++               return result;
 +         }
 +         if (abs_ns_to_rel_ms(abs_timeout_ns) == 0)
 +            return VK_TIMEOUT;
-+         Sleep(1);
++         /* Cold contexts need a nonzero first wait. Rotate the bounded
++          * slice so one pending fence cannot starve the other contexts.
++          */
++         uint64_t slice = MIN2(abs_timeout_ns, (uint64_t)os_time_get_nano() + 1000000ull);
++         struct vk_gsl_syncobj *s = container_of(waits[next].sync, struct vk_gsl_syncobj, vk);
++         VkResult result = gsl_syncobj_wait(&s->syncobj, slice);
++         if (result != VK_TIMEOUT)
++            return result;
++         if ((uint64_t)os_time_get_nano() < slice)
++            Sleep(1);
 +      }
 +   } else {
 +      for (uint32_t i = 0; i < wait_count; i++) {
@@ -2568,17 +2531,41 @@ new file mode 100644
 +   return VK_SUCCESS;
 +}
 +
-+static bool
++/* A staging allocation cannot be reused until its newest IB has retired.
++ * Bound internal waits even when the application submitted without a fence.
++ */
++static VkResult
++gsl_ring_wait_idle(struct gsl_ib_ring *ring)
++{
++   if (!ring->offset)
++      return VK_SUCCESS;
++   /* A populated ring must have a real completion timestamp. */
++   if (!ring->last_ts || ring->last_ts == UINT32_MAX ||
++       !__atomic_load_n(&ring->has_submitted, __ATOMIC_ACQUIRE))
++      return VK_ERROR_DEVICE_LOST;
++   return gsl_wait_ts_ctx(ring, ring->ctx_id, ring->last_ts,
++                          os_time_get_absolute_timeout(5000000000ull));
++}
++
++static VkResult
 +gsl_ring_ensure(struct gsl_ib_ring *ring, uint64_t min_size)
 +{
 +   uint64_t want = min_size < (2ull << 20) ? (2ull << 20) : align64(min_size * 2, 0x10000);
-+   if (ring->memdesc && ring->size >= min_size)
-+      return true;
-+
-+   /* Wait for any previous IB1 in old ring before freeing */
 +   if (ring->memdesc) {
-+      if (ring->last_ts)
-+         gsl_wait_ts_ctx(ring, ring->ctx_id, ring->last_ts, UINT64_MAX);
++      if (min_size <= ring->size - ring->offset)
++         return VK_SUCCESS;
++
++      /* Wrapping and growing both invalidate the previous cycle. Wait for
++       * its newest submission before changing the cursor or allocation.
++       */
++      VkResult result = gsl_ring_wait_idle(ring);
++      if (result != VK_SUCCESS)
++         return result;
++      if (min_size <= ring->size) {
++         ring->offset = 0;
++         return VK_SUCCESS;
++      }
++
 +      g_gsl.memory_free_pure(ring->memdesc);
 +      free(ring->memdesc);
 +      free(ring->handle_ptr);
@@ -2590,7 +2577,6 @@ new file mode 100644
 +      ring->gpuaddr = 0;
 +      ring->size = 0;
 +      ring->offset = 0;
-+      ring->wrap_ts = 0;
 +      ring->last_ts = 0;
 +   }
 +
@@ -2601,7 +2587,7 @@ new file mode 100644
 +      free(priv);
 +      free(out_handle);
 +      free(memdesc);
-+      return false;
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   }
 +
 +   uint32_t priv_size = 0x130;
@@ -2632,7 +2618,7 @@ new file mode 100644
 +      free(priv);
 +      free(out_handle);
 +      free(memdesc);
-+      return false;
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   }
 +
 +   void *hostptr = NULL;
@@ -2647,9 +2633,8 @@ new file mode 100644
 +   ring->gpuaddr = gpuaddr;
 +   ring->size = want;
 +   ring->offset = 0;
-+   ring->wrap_ts = 0;
 +   ring->last_ts = 0;
-+   return true;
++   return VK_SUCCESS;
 +}
 +
 +static void
@@ -2657,9 +2642,17 @@ new file mode 100644
 +{
 +   struct gsl_ib_ring *ring = gsl_get_ring(ctx_id);
 +   if (ring) {
-+      if (ring->last_ts)
-+         gsl_wait_ts_ctx(ring, ctx_id, ring->last_ts, UINT64_MAX);
++      VkResult result = gsl_ring_wait_idle(ring);
 +      mtx_lock(&ring->wait_mtx);
++      /* If retirement failed, tear down the context before releasing its
++       * staging allocation. Never recycle the slot if teardown also fails.
++       */
++      if (g_gsl.context_destroy(g_gsl.devhandle, ctx_id) != 0 &&
++          result != VK_SUCCESS) {
++         mesa_loge("turnip-gsl: retaining live staging ring for ctx=%u", ctx_id);
++         mtx_unlock(&ring->wait_mtx);
++         return;
++      }
 +      if (ring->memdesc) {
 +         g_gsl.memory_free_pure(ring->memdesc);
 +         free(ring->memdesc);
@@ -2672,15 +2665,15 @@ new file mode 100644
 +         ring->gpuaddr = 0;
 +         ring->size = 0;
 +         ring->offset = 0;
-+         ring->wrap_ts = 0;
 +         ring->last_ts = 0;
 +      }
 +      ring->syncobj_ready = false;
 +      __atomic_store_n(&ring->has_submitted, false, __ATOMIC_RELEASE);
 +      __atomic_store_n(&ring->retired_ts, 0u, __ATOMIC_RELEASE);
++      AcquireSRWLockExclusive(&g_ring_mtx);
 +      __atomic_store_n(&ring->ctx_id, 0u, __ATOMIC_RELEASE);
-+      g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
 +      mtx_unlock(&ring->wait_mtx);
++      ReleaseSRWLockExclusive(&g_ring_mtx);
 +   } else {
 +      g_gsl.context_destroy(g_gsl.devhandle, ctx_id);
 +   }
@@ -2698,7 +2691,10 @@ new file mode 100644
 +      mesa_loge("turnip-gsl: gsl_context_create failed");
 +      return -1;
 +   }
-+   gsl_get_ring(ctx);
++   if (!gsl_get_ring(ctx)) {
++      g_gsl.context_destroy(g_gsl.devhandle, ctx);
++      return -1;
++   }
 +   queue->msm_queue_id = ctx;
 +   queue->fence = 0;
 +   return 0;
@@ -2982,7 +2978,8 @@ new file mode 100644
 +      struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
 +      if (s->syncobj.state == GSL_SYNCOBJ_STATE_TS) {
 +         if (num_entries == 0 || s->syncobj.queue != queue) {
-+            gsl_syncobj_wait(&s->syncobj, UINT64_MAX);
++            if (gsl_syncobj_wait(&s->syncobj, UINT64_MAX) != VK_SUCCESS)
++               return vk_device_set_lost(&queue->device->vk, "GSL submit dependency failed");
 +         }
 +      }
 +   }
@@ -3092,21 +3089,13 @@ new file mode 100644
 +       * without preemption boundaries splitting a render pass.
 +       */
 +      struct gsl_ib_ring *ring = gsl_get_ring(queue->msm_queue_id);
-+      if (!ring || !gsl_ring_ensure(ring, total_size)) {
-+         return vk_device_set_lost(&queue->device->vk,
-+                                   "gsl staging IB1 ring allocation failed (size=%llu)",
-+                                   (unsigned long long)total_size);
-+      }
-+
-+      if (ring->offset + total_size > ring->size) {
-+         /* Wait for the newest submission of the previous ring cycle, not the
-+          * first one: the first timestamp only proves the oldest IB finished,
-+          * while this write overwrites the whole ring from offset 0. */
-+         if (ring->last_ts)
-+            gsl_wait_ts_ctx(ring, queue->msm_queue_id, ring->last_ts, UINT64_MAX);
-+         ring->wrap_ts = ring->last_ts;
-+         ring->offset = 0;
-+      }
++      if (!ring)
++         return vk_device_set_lost(&queue->device->vk, "GSL staging ring unavailable");
++      VkResult result = gsl_ring_ensure(ring, total_size);
++      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
++         return vk_error(queue->device, result);
++      if (result != VK_SUCCESS)
++         return vk_device_set_lost(&queue->device->vk, "GSL staging ring wait failed (%d)", result);
 +
 +      int64_t ct0 = gsl_frame_stats_enabled() ? os_time_get_nano() : 0;
 +      uint64_t dst_off = ring->offset;
@@ -3156,8 +3145,6 @@ new file mode 100644
 +
 +      ring->offset = align64(dst_off + total_size, 64);
 +      ring->last_ts = timestamp;
-+      if (ring->wrap_ts == 0)
-+         ring->wrap_ts = timestamp;
 +   }
 +
 +   struct gsl_ib_ring *sub_ring = gsl_get_ring(queue->msm_queue_id);
@@ -3179,11 +3166,11 @@ new file mode 100644
 +static VkResult
 +gsl_queue_wait_fence(struct tu_queue *queue, uint32_t fence, uint64_t timeout_ns)
 +{
-+   uint64_t abs_ns = (timeout_ns == 0)
-+                        ? 0
-+                        : ((timeout_ns == UINT64_MAX)
-+                              ? UINT64_MAX
-+                              : (uint64_t)os_time_get_nano() + timeout_ns);
++   uint64_t abs_ns = timeout_ns;
++   if (timeout_ns && timeout_ns != UINT64_MAX) {
++      uint64_t now = os_time_get_nano();
++      abs_ns = now + MIN2(timeout_ns, UINT64_MAX - 1 - now);
++   }
 +   return gsl_wait_ts(queue, fence, abs_ns);
 +}
 +
@@ -5250,10 +5237,17 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     return VK_SUCCESS;
  }
  
-@@ -625,10 +838,33 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+@@ -625,10 +838,40 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
     struct wsi_win32_swapchain *chain =
        (struct wsi_win32_swapchain *) drv_chain;
  
++   /* Stop presenting, but drain queued fence waits before freeing images. */
++   mtx_lock(&chain->acquire_mutex);
++   if (chain->status == VK_SUCCESS)
++      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
++   u_cnd_monotonic_broadcast(&chain->acquire_cond);
++   mtx_unlock(&chain->acquire_mutex);
++
 +   if (chain->present_worker.enabled) {
 +      mtx_lock(&chain->present_worker.mutex);
 +      chain->present_worker.stop = true;
@@ -5285,7 +5279,85 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  
     if (chain->surface->current_swapchain == chain)
        chain->surface->current_swapchain = NULL;
-@@ -742,6 +978,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
+@@ -655,19 +898,30 @@ wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
+    return &chain->images[image_index].base;
+ }
+ 
+-static void
+-wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
+-                         struct wsi_win32_image *image)
++static VkResult
++wsi_win32_status(struct wsi_win32_swapchain *chain)
+ {
+-   if (!chain->dxgi)
+-      mtx_lock(&chain->acquire_mutex);
++   mtx_lock(&chain->acquire_mutex);
++   VkResult result = chain->status;
++   mtx_unlock(&chain->acquire_mutex);
++   return result;
++}
+ 
++static VkResult
++wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
++                         struct wsi_win32_image *image, VkResult result)
++{
++   mtx_lock(&chain->acquire_mutex);
++   /* Publish the first failure before waking any thread that could reuse
++    * the image. A successful later frame must never clear the error.
++    */
++   if (chain->status == VK_SUCCESS)
++      chain->status = result;
++   result = chain->status;
+    image->state = WSI_IMAGE_IDLE;
+-
+-   if (!chain->dxgi) {
+-      u_cnd_monotonic_broadcast(&chain->acquire_cond);
+-      mtx_unlock(&chain->acquire_mutex);
+-   }
++   u_cnd_monotonic_broadcast(&chain->acquire_cond);
++   mtx_unlock(&chain->acquire_mutex);
++   return result;
+ }
+ 
+ static VkResult
+@@ -677,14 +931,15 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *)drv_chain;
+ 
+-   if (chain->status == VK_ERROR_SURFACE_LOST_KHR)
+-      return chain->status;
++   VkResult result = wsi_win32_status(chain);
++   if (result == VK_ERROR_SURFACE_LOST_KHR)
++      return result;
+ 
+    for (uint32_t i = 0; i < count; i++) {
+       uint32_t index = indices[i];
+       assert(index < chain->base.image_count);
+       assert(chain->images[index].state == WSI_IMAGE_DRAWING);
+-      wsi_win32_set_image_idle(chain, &chain->images[index]);
++      wsi_win32_set_image_idle(chain, &chain->images[index], VK_SUCCESS);
+    }
+ 
+    return VK_SUCCESS;
+@@ -709,6 +964,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+                                         const VkAcquireNextImageInfoKHR *info,
+                                         uint32_t *out_image_index)
+ {
++   if (chain->status != VK_SUCCESS)
++      return chain->status;
+    if (wsi_win32_find_idle_image(chain, out_image_index))
+       return VK_SUCCESS;
+ 
+@@ -721,6 +978,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+    do {
+       int ret = u_cnd_monotonic_timedwait(
+          &chain->acquire_cond, &chain->acquire_mutex, &abs_timespec);
++      if (chain->status != VK_SUCCESS)
++         return chain->status;
+       if (ret == thrd_timedout)
+          return VK_TIMEOUT;
+       else if (ret != thrd_success)
+@@ -742,6 +1001,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
     return result;
  }
  
@@ -5307,17 +5379,28 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static VkResult
  wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                               const VkAcquireNextImageInfoKHR *info,
-@@ -754,6 +1005,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
-    if (chain->status != VK_SUCCESS)
-       return chain->status;
+@@ -750,9 +1024,12 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *)drv_chain;
  
+-   /* Bail early if the swapchain is broken */
+-   if (chain->status != VK_SUCCESS)
+-      return chain->status;
++   VkResult status = wsi_win32_status(chain);
++   if (status != VK_SUCCESS)
++      return status;
++
 +   if (!chain->dxgi && wsi_win32_is_out_of_date(chain))
 +      return VK_ERROR_OUT_OF_DATE_KHR;
-+
+ 
     /* acquire timeout has to be explicitly handled for sw wsi */
     if (!chain->dxgi)
-       return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
-@@ -823,6 +1077,205 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -818,11 +1095,220 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+       chain->surface->current_swapchain = chain;
+    }
+ 
+-   /* Mark the other image idle */
+-   chain->status = VK_SUCCESS;
     return VK_SUCCESS;
  }
  
@@ -5348,14 +5431,17 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +   }
 +   HRESULT hr = chain->d3d11.swapchain->GetBuffer(
 +      0, TU_IID_ID3D11Texture2D, (void **)&backbuf);
-+   if (SUCCEEDED(hr) && backbuf) {
-+      wsi->d3d11.context->UpdateSubresource(
-+         backbuf, 0, NULL,
-+         image->base.cpu_map,
-+         (UINT)image->base.row_pitches[0],
-+         0);
-+      backbuf->Release();
++   if (FAILED(hr) || !backbuf) {
++      if (backbuf)
++         backbuf->Release();
++      mtx_unlock(&wsi->d3d11.mutex);
++      return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
++                ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
 +   }
++   wsi->d3d11.context->UpdateSubresource(
++      backbuf, 0, NULL, image->base.cpu_map,
++      (UINT)image->base.row_pitches[0], 0);
++   backbuf->Release();
 +   if (stats_on) QueryPerformanceCounter(&qt1);
 +
 +   UINT sync_interval = 0;
@@ -5388,6 +5474,8 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +
 +   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
 +      result = VK_ERROR_DEVICE_LOST;
++   else if (FAILED(hr))
++      result = VK_ERROR_OUT_OF_DATE_KHR;
 +
 +   mtx_unlock(&wsi->d3d11.mutex);
 +   return result;
@@ -5451,14 +5539,31 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +      ReleaseDC(chain->wnd, dst_dc);
 +   }
 +
-+   return chain->status;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_win32_wait_image(struct wsi_win32_swapchain *chain, uint32_t index)
++{
++   if (!chain->base.fences || chain->base.fences[index] == VK_NULL_HANDLE)
++      return VK_SUCCESS;
++   return chain->base.wsi->WaitForFences(chain->base.device, 1,
++                                         &chain->base.fences[index], true, UINT64_MAX);
++}
++
++static VkResult
++wsi_win32_finish_present(struct wsi_win32_swapchain *chain,
++                         struct wsi_win32_image *image, VkResult result)
++{
++   if (result == VK_SUCCESS && wsi_win32_status(chain) == VK_SUCCESS)
++      result = wsi_win32_present_image_now(chain, image);
++   return wsi_win32_set_image_idle(chain, image, result);
 +}
 +
 +static int
 +wsi_win32_present_worker_main(void *arg)
 +{
 +   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)arg;
-+   const struct wsi_device *wsi = chain->base.wsi;
 +
 +   for (;;) {
 +      mtx_lock(&chain->present_worker.mutex);
@@ -5472,7 +5577,6 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +      uint32_t image_index = chain->present_worker.queue[chain->present_worker.head];
 +      chain->present_worker.head = (chain->present_worker.head + 1) % ARRAY_SIZE(chain->present_worker.queue);
 +      chain->present_worker.count--;
-+      bool stopping = chain->present_worker.stop;
 +      mtx_unlock(&chain->present_worker.mutex);
 +
 +      struct wsi_win32_image *image = &chain->images[image_index];
@@ -5485,10 +5589,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +      LARGE_INTEGER wf = {}, wt0 = {}, wt1 = {};
 +      if (wstats) { QueryPerformanceFrequency(&wf); QueryPerformanceCounter(&wt0); }
 +
-+      if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
-+         wsi->WaitForFences(chain->base.device, 1,
-+                            &chain->base.fences[image_index], true, ~0ull);
-+      }
++      VkResult result = wsi_win32_wait_image(chain, image_index);
 +
 +      if (wstats) {
 +         QueryPerformanceCounter(&wt1);
@@ -5509,13 +5610,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +         }
 +      }
 +
-+      if (!stopping) {
-+         VkResult res = wsi_win32_present_image_now(chain, image);
-+         if (res == VK_ERROR_DEVICE_LOST)
-+            chain->status = res;
-+      }
-+
-+      wsi_win32_set_image_idle(chain, image);
++      wsi_win32_finish_present(chain, image, result);
 +   }
 +   return 0;
 +}
@@ -5523,17 +5618,22 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static VkResult
  wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                          uint32_t image_index,
-@@ -838,20 +1291,41 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -838,20 +1324,35 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
  
 -   char *ptr = (char *)image->base.cpu_map;
 -   char *dptr = (char *)image->sw.ppvBits;
++   VkResult result;
 +   if (chain->present_worker.enabled) {
 +      mtx_lock(&chain->acquire_mutex);
 +      image->state = WSI_IMAGE_QUEUED;
 +      mtx_unlock(&chain->acquire_mutex);
-+
+ 
+-   for (unsigned h = 0; h < chain->extent.height; h++) {
+-      memcpy(dptr, ptr, chain->extent.width * 4);
+-      dptr += image->sw.bmp_row_pitch;
+-      ptr += image->base.row_pitches[0];
 +      mtx_lock(&chain->present_worker.mutex);
 +      if (chain->present_worker.count < ARRAY_SIZE(chain->present_worker.queue)) {
 +         chain->present_worker.queue[chain->present_worker.tail] = image_index;
@@ -5541,40 +5641,30 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +         chain->present_worker.count++;
 +         cnd_signal(&chain->present_worker.cond);
 +         mtx_unlock(&chain->present_worker.mutex);
++         result = wsi_win32_status(chain);
 +      } else {
 +         mtx_unlock(&chain->present_worker.mutex);
-+         /* Ring full (unlikely): fall back to inline present */
-+         if (chain->base.fences && chain->base.fences[image_index] != VK_NULL_HANDLE) {
-+            chain->base.wsi->WaitForFences(chain->base.device, 1,
-+                                           &chain->base.fences[image_index], true, ~0ull);
-+         }
-+         wsi_win32_present_image_now(chain, image);
-+         wsi_win32_set_image_idle(chain, image);
++         /* Ring full. Use the same checked wait as the worker. */
++         result = wsi_win32_finish_present(chain, image,
++                                         wsi_win32_wait_image(chain, image_index));
 +      }
- 
--   for (unsigned h = 0; h < chain->extent.height; h++) {
--      memcpy(dptr, ptr, chain->extent.width * 4);
--      dptr += image->sw.bmp_row_pitch;
--      ptr += image->base.row_pitches[0];
-+      if (chain->status == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
-+         return VK_ERROR_OUT_OF_DATE_KHR;
-+      return chain->status;
++   } else {
++      result = wsi_win32_finish_present(chain, image,
++                                         wsi_win32_wait_image(chain, image_index));
     }
 -   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
 -      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
  
-+   VkResult result = wsi_win32_present_image_now(chain, image);
-    wsi_win32_set_image_idle(chain, image);
- 
--   return chain->status;
+-   wsi_win32_set_image_idle(chain, image);
 +   if (result == VK_SUCCESS && wsi_win32_is_out_of_date(chain))
 +      return VK_ERROR_OUT_OF_DATE_KHR;
-+
+ 
+-   return chain->status;
 +   return result;
  }
  
  static VkResult
-@@ -1000,6 +1474,19 @@ wsi_win32_surface_create_swapchain(
+@@ -1000,9 +1501,24 @@ wsi_win32_surface_create_swapchain(
     chain->base.queue_present = wsi_win32_queue_present;
     chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
     chain->extent = create_info->imageExtent;
@@ -5593,8 +5683,13 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +   }
  
     chain->wsi = wsi;
++   mtx_lock(&chain->acquire_mutex);
     chain->status = VK_SUCCESS;
-@@ -1010,6 +1497,8 @@ wsi_win32_surface_create_swapchain(
++   mtx_unlock(&chain->acquire_mutex);
+ 
+    chain->surface = surface;
+ 
+@@ -1010,6 +1526,8 @@ wsi_win32_surface_create_swapchain(
        result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
        if (result != VK_SUCCESS)
           goto fail;
@@ -5603,10 +5698,15 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     }
  
     for (uint32_t image = 0; image < num_images; image++) {
-@@ -1022,6 +1511,28 @@ wsi_win32_surface_create_swapchain(
+@@ -1022,6 +1540,32 @@ wsi_win32_surface_create_swapchain(
        chain->base.image_count++;
     }
  
++   /* Take ownership of the software fence wait even in synchronous mode.
++    * The generic software path cannot publish failures to Win32 acquires.
++    */
++   chain->base.async_present = !chain->dxgi;
++
 +   /* Enable async present worker for multi-buffered user-mode swapchains so
 +    * GPU rendering of frame N+1 overlaps with waiting and presenting frame N. */
 +   {
@@ -5617,7 +5717,6 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +               if (thrd_create(&chain->present_worker.thread,
 +                               wsi_win32_present_worker_main, chain) == thrd_success) {
 +                  chain->present_worker.enabled = true;
-+                  chain->base.async_present = true;
 +               } else {
 +                  cnd_destroy(&chain->present_worker.cond);
 +                  mtx_destroy(&chain->present_worker.mutex);
@@ -5632,7 +5731,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -1109,6 +1620,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -1109,6 +1653,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;
  
@@ -5642,7 +5741,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     if (!wsi_device->sw) {
        wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
        if (!wsi->dxgi.factory) {
-@@ -1157,5 +1671,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+@@ -1157,5 +1704,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
     if (wsi->dxgi.dcomp)
        wsi->dxgi.dcomp->Release();
  

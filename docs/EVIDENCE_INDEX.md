@@ -4,6 +4,23 @@
 
 Tests on 16 December 2026 used a HUAWEI MateBook E Go with Windows 11 on Arm, Snapdragon 8cx Gen 3 and Adreno 690. Two different builds were tested. Both report Vulkan 1.3.363, so the API version alone cannot identify the file.
 
+## December 23, 2026 release
+
+The supplied Phase 1+2 validation logs record 48 passing cases across ARM64, ARM64EC and x64, including rendering and visible presentation for both ICDs. WDDM external-sharing cases used the extension opt-ins.
+
+| Backend | Tag | Package | DLL SHA-256 | ZIP SHA-256 |
+| --- | --- | --- | --- | --- |
+| GSL | [v26.3.1-8280xp-arm64x-20261223](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261223) | `mesa-turnip-26.3.1-8280xp-arm64x-20261223.zip` | `42A47B3D648DC3DA7548A575BE9206927BBEE15523D0C1C7D145325176127465` | `A63FA04C31A0A7D61CC7D0CA6E1D181A794C821BCDE71DFC5278A1CCDDB45190` |
+| WDDM | [v26.3.1-8280xp-arm64x-wddm-20261223](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261223) | `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261223.zip` | `3A5801DB65B0A93255DC3425896545A381733F8647C38C01C8D77C9510585050` | `098F0D30AF7BFDDAFECFF636FB0BC757E362CAE67D3292B355B0CB6BAFAB3C6F` |
+
+AC-powered SC8280XP / Adreno 690 results:
+
+- 3DMark Steel Nomad Light Vulkan scored **1,009–1,030**, up to about **87%** of Qualcomm Vulkan 1.1 (**1,187**). With WDDM and `TU_A690_COMPUTE_WFI=0`, runs scored **1,024–1,027**.
+- AnTuTu v12.0.4 in MuMu scored **1,330,974 total / 261,654 GPU / 239,621–246,644 UX** versus Qualcomm native **~1,338,000 / 293,114 / 206,388**.
+- LuDaShi in MuMu scored **2,027,778–2,051,570 total / 1,458,787–1,481,437 GPU**.
+
+Try `TU_DEBUG=gmem` for low-draw-count 2D or H5 games in Android emulators. For heavy mixed compute and graphics workloads, WDDM users can try `TU_A690_COMPUTE_WFI=0`. WDDM defaults to `true` and GSL always retains the post-dispatch wait.
+
 ## Reading the comparison
 
 The README shows the Vulkan API versions reported by the Qualcomm driver (1.1), Microsoft DZN (1.2.359) and Turnip (1.3.363) on the test machine. These are feature levels, not speed measurements. We have no matched Microsoft-versus-Zink OpenGL benchmark.
