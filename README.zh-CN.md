@@ -36,9 +36,7 @@ SC8280XP / Adreno 690 接电实测：
 
 ## 先试一个应用
 
-- **12 月 22 日 GSL 与 WDDM**在 Adreno 690 的所有渲染路径关闭 LRZ 反馈（`has_lrz_feedback = False`），继续关闭 LRZ 快速清除与方向追踪，保留 CCU 维护前和计算分派后的等待。逐绘制颜色缓存清理默认关闭，可用 `TU_A690_DRAW_SYNC=1` 启用。包含 Akisaira 的 `eca2f80c` 和 `40266521` 修复。
-- **12 月 20 日 r2 性能基线**：保留修复 MuMu 偶发棋盘格花屏的 `TU_A690_DRAW_SYNC`（默认开启，无需额外环境变量），并将强制颜色缓存清理限定在含有效颜色附件的 Render Pass 内，同机 3DMark Steel Nomad Light 帧率提升 **+5.76%**（`6.953` → `7.354 FPS`）。
-- **WDDM 实验预发行版**：基于 [`wddm` 分支](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm)（高通 QCT 4.49 直连，`-Backend wddm`）构建，包含上述全部 A690 修复、多线程 BO 回收修复、按需开启的 PM4 黑匣子日志（`TU_WDDM_FAILURE_LOG`），以及 Win32 外部时间线信号量与零中转直连共享 D3D12 2D 纹理导入（`TU_WDDM_EXTERNAL_SEMAPHORE=1`、`TU_WDDM_EXTERNAL_MEMORY=1`）。部分游戏/模拟器中 WDDM 帧率表现可能优于 GSL，欢迎按需对比测试。
+- **WDDM 实验预发行版**：基于 [`wddm` 分支](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm)（高通 QCT 4.49 直连，`-Backend wddm`）构建，包含上述全部 A690 与 Win32 WSI 修复、Bridge Cut #1 提交优化、锁外 KMT BO 回收、按需开启的 PM4 黑匣子日志（`TU_WDDM_FAILURE_LOG`），以及 Win32 外部时间线信号量与直连共享 D3D12 2D 纹理导入（`TU_WDDM_EXTERNAL_SEMAPHORE=1`、`TU_WDDM_EXTERNAL_MEMORY=1`）。部分游戏/模拟器中 WDDM 帧率表现优于 GSL，欢迎按需对比测试。
 
 1. 前往 [Releases 页面](https://github.com/KarenKastlana/mesa-8280xp-woa/releases) 下载 `mesa-turnip-26.3.1-8280xp-arm64x-20261223.zip`（GSL 正式版）或 `mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261223.zip`（WDDM 实验版），完整解压。
 2. 退出要测试的程序，把它的 **EXE 文件**拖到 `turnip\vulkan\run-with-turnip.cmd` 上。
@@ -67,11 +65,11 @@ SC8280XP / Adreno 690 接电实测：
 
 ## 在 8cx Gen 3 上的验证
 
-测试机是搭载 8cx Gen 3 的华为 MateBook E Go：
-- **12 月 22 日实测记录**中，MuMu 安兔兔 v12.0.4 无棋盘格花屏，总分 **1,330,974**，GPU **261,654**（Marooned **121,998**，Coastline **139,656**），UX **239,621**。GPU 分数提升 **32.5%**。赛尔号以 **2K、60/90 FPS** 运行，无棋盘格花屏。
-- **12 月 20 日 r2 3DMark 基线**：在 3DMark Steel Nomad Light Vulkan 同机背靠背测试中（默认开启 `TU_A690_DRAW_SYNC`），GSL r2 平均帧率从初版的 `6.953 FPS`（1,002 分）提升至 **`7.354 FPS`（+5.76%）**；WDDM 实验版稳定完赛（**`6.97–7.29 FPS`**）。
+测试机为接电状态下的华为 MateBook E Go（骁龙 8cx Gen 3 / Adreno 690）：
+- **自动化验证（48/48 通过）**：GSL 与 WDDM 均通过 ARM64、ARM64EC 和 x64 的离屏渲染与可见窗口呈现/缩放验证（像素回读 SHA-256 `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`）；WDDM 开启 `TU_WDDM_EXTERNAL_MEMORY=1` 和 `TU_WDDM_EXTERNAL_SEMAPHORE=1` 后通过 30/30 外部共享矩阵测试。
+- **跑分与实际应用**：3DMark Steel Nomad Light Vulkan **1,009–1,030**（高通原生 Vulkan 1.1 为 **1,187**）；MuMu 安兔兔 v12.0.4 无棋盘格花屏，总分 **1,330,974** / GPU **261,654** / UX **239,621–246,644**；MuMu 鲁大师总分 **2,027,778–2,051,570** / GPU **1,458,787–1,481,437**；赛尔号配合 `TU_DEBUG=gmem` 以 **2K、60/90 FPS** 稳定运行。
 
-这台电脑上的本地综合套件还完成了 3DMark Steel Nomad Light Vulkan 测试，成绩为 **1,082 分，8.02 FPS**。这次使用的 DLL 与 GitHub 发布包不同。[验证记录](docs/EVIDENCE_INDEX.md)列出了各版本的详细数据与哈希。
+历史版本基线、详细数据与哈希请查阅[验证记录](docs/EVIDENCE_INDEX.md)。
 
 ## 源码与贡献
 
