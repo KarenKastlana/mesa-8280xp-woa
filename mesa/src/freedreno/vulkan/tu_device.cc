@@ -127,7 +127,6 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
                        sizeof(device->compiler_options));
    {
       const char *ep_ps = getenv("TU_EARLY_PREAMBLE_PS");
-      const char *ep_all = getenv("TU_EARLY_PREAMBLE");
       const char *t128 = getenv("TU_FORCE_THREAD128");
       const char *csdim = getenv("TU_CS_DIM_AUTO");
       bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
@@ -1771,6 +1770,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 8: {
       device->dev_info = info;
       if (device->dev_id.gpu_id == 690) {
+         device->dev_info.props.enable_lrz_fast_clear =
+            debug_get_bool_option("TU_A690_LRZ_FAST_CLEAR", device->dev_info.props.enable_lrz_fast_clear);
+         device->dev_info.props.has_lrz_dir_tracking =
+            debug_get_bool_option("TU_A690_LRZ_DIR_TRACKING", device->dev_info.props.has_lrz_dir_tracking);
+         device->dev_info.props.has_lrz_feedback =
+            debug_get_bool_option("TU_A690_LRZ_FEEDBACK", device->dev_info.props.has_lrz_feedback);
          if (debug_get_bool_option("TU_A690_NATIVE_REGS", false)) {
             for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
                if (!device->dev_info.magic_raw[i].reg)
@@ -4364,7 +4369,7 @@ tu_CreateFramebuffer(VkDevice _device,
                struct fdl_lrz_fdm_extra_size extra_size =
                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
                      device->physical_device->info, image_info->width,
-                     image_info->height, pass->attachments[0].samples,
+                     image_info->height, pass->attachments[i].samples,
                      image_info->layerCount);
                framebuffer->max_tile_w_constraint = extra_size.extra_width;
                framebuffer->max_tile_h_constraint = extra_size.extra_height;

@@ -48,6 +48,30 @@ diff --git a/src/compiler/isaspec/isaspec_decode_impl.c b/src/compiler/isaspec/i
  
  #include "isa.h"
  
+diff --git a/src/freedreno/ci/freedreno-a660-fails.txt b/src/freedreno/ci/freedreno-a660-fails.txt
+--- a/src/freedreno/ci/freedreno-a660-fails.txt
++++ b/src/freedreno/ci/freedreno-a660-fails.txt
+@@ -76,4 +76,3 @@ Basic@bufferreadwriterect,Fail
+ 
+ # Nightly run expectations update
+ dEQP-VK.info.device_extension_dependencies,Fail
+-
+diff --git a/src/freedreno/ci/freedreno-a702-fails.txt b/src/freedreno/ci/freedreno-a702-fails.txt
+--- a/src/freedreno/ci/freedreno-a702-fails.txt
++++ b/src/freedreno/ci/freedreno-a702-fails.txt
+@@ -107,12 +107,6 @@ dEQP-VK.shader_object.misc.state.pipeline.vert.depth.bias,Fail
+ dEQP-VK.shader_object.misc.state.pipeline.vert_frag.depth.bias,Fail
+ gmem-dEQP-VK.shader_object.misc.state.pipeline.vert.depth.bias,Fail
+ 
+-dEQP-VK.ycbcr.copy.a1b5g5r5_unorm_pack16.g8_b8r8_2plane_420_unorm.optimal_optimal,Fail
+-dEQP-VK.ycbcr.copy.a4b4g4r4_unorm_pack16.g8_b8r8_2plane_420_unorm.optimal_optimal,Fail
+-dEQP-VK.ycbcr.copy.b5g6r5_unorm_pack16.g8_b8r8_2plane_420_unorm.optimal_optimal,Fail
+-dEQP-VK.ycbcr.copy.r16_unorm.g8_b8r8_2plane_420_unorm.optimal_optimal,Fail
+-gmem-dEQP-VK.ycbcr.copy.a4b4g4r4_unorm_pack16.g8_b8r8_2plane_420_unorm.optimal_optimal,Fail
+-
+ # Only failing with GMEM
+ gmem-dEQP-VK.memory.pipeline_barrier.host_write_storage_buffer.1048576,Fail
+ gmem-dEQP-VK.memory.pipeline_barrier.host_write_storage_texel_buffer.1024,Fail
 diff --git a/src/freedreno/common/freedreno_dev_info.c b/src/freedreno/common/freedreno_dev_info.c
 --- a/src/freedreno/common/freedreno_dev_info.c
 +++ b/src/freedreno/common/freedreno_dev_info.c
@@ -62,16 +86,13 @@ diff --git a/src/freedreno/common/freedreno_dev_info.c b/src/freedreno/common/fr
 diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
 --- a/src/freedreno/common/freedreno_devices.py
 +++ b/src/freedreno/common/freedreno_devices.py
-@@ -705,7 +705,12 @@ add_gpus([
+@@ -705,7 +705,9 @@ add_gpus([
          GPUId(chip_id=0xffff06090000, name="FD690"), # Default no-speedbin fallback
      ], A6xxGPUInfo(
          CHIP.A6XX,
 -        [a6xx_base, a6xx_gen4, GPUProps(broken_ds_ubwc_quirk = True)],
 +        [a6xx_base, a6xx_gen4, GPUProps(
 +            broken_ds_ubwc_quirk = True,
-+            has_lrz_feedback = False,
-+            enable_lrz_fast_clear = False,
-+            has_lrz_dir_tracking = False,
 +        )],
          num_ccu = 8,
          tile_align_w = 64,
@@ -130,6 +151,19 @@ diff --git a/src/freedreno/common/redump.h b/src/freedreno/common/redump.h
  
  enum rd_sect_type {
     RD_NONE,
+diff --git a/src/freedreno/fdl/freedreno_lrz_layout.h b/src/freedreno/fdl/freedreno_lrz_layout.h
+--- a/src/freedreno/fdl/freedreno_lrz_layout.h
++++ b/src/freedreno/fdl/freedreno_lrz_layout.h
+@@ -217,7 +217,8 @@ fdl6_lrz_layout_init(struct fdl_lrz_layout *lrz_layout,
+       (CHIP >= A7XX ? 2 : 1);
+ 
+    if (dev_info->props.enable_lrz_fast_clear ||
+-       dev_info->props.has_lrz_dir_tracking) {
++       dev_info->props.has_lrz_dir_tracking ||
++       dev_info->props.has_lrz_feedback) {
+       lrz_layout->lrz_fc_offset =
+          lrz_layout->lrz_offset + lrz_size;
+       lrz_size += sizeof(fd_lrzfc_layout<CHIP>);
 diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
 --- a/src/freedreno/ir3/instr-a3xx.h
 +++ b/src/freedreno/ir3/instr-a3xx.h
@@ -175,6 +209,103 @@ diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
        } cat6;
        struct {
           unsigned w : 1; /* write */
+@@ -2145,7 +2145,13 @@ is_ss_producer(struct ir3_instruction *instr)
+    if (instr->block->in_early_preamble && writes_addr1(instr))
+       return true;
+ 
+-   return is_sfu(instr) || is_local_mem_load(instr) || instr->opc == OPC_SHFL;
++   if ((instr->opc == OPC_RESINFO || instr->opc == OPC_RESBASE) &&
++       !has_dummy_dst(instr)) {
++      return true;
++   }
++
++   return is_sfu(instr) || is_local_mem_load(instr) ||
++          is_local_atomic(instr->opc) || instr->opc == OPC_SHFL;
+ }
+ 
+ static inline bool
+@@ -2195,7 +2201,7 @@ is_sy_producer(struct ir3_instruction *instr)
+ {
+    return is_tex_or_prefetch(instr) ||
+       (is_load(instr) && !is_local_mem_load(instr)) ||
+-      is_atomic(instr->opc);
++      (is_atomic(instr->opc) && !is_local_atomic(instr->opc));
+ }
+ 
+ static inline bool
+diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+--- a/src/freedreno/ir3/ir3_array_to_ssa.c
++++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept.
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_cf.c b/src/freedreno/ir3/ir3_cf.c
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -9,8 +9,8 @@
+ #include "ir3_shader.h"
+ 
+ static bool
+-is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+-             struct ir3_instruction *src_instr)
++is_safe_conv(struct ir3_instruction *instr, type_t src_type, type_t dst_type,
++             opc_t *src_opc, struct ir3_instruction *src_instr)
+ {
+    if (instr->opc != OPC_MOV)
+       return false;
+@@ -22,6 +22,12 @@ is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+        full_type(instr->cat1.src_type) != full_type(instr->cat1.dst_type))
+       return false;
+ 
++   /* All uses are retyped to dst_type, so they must convert to the same size
++    * (u8 is a half type, so u16->u8 and u16->u32 can't both fold).
++    */
++   if (type_size(instr->cat1.dst_type) != type_size(dst_type))
++      return false;
++
+    /* mul.s24/u24 always return 32b result regardless of its sources size,
+     * hence we cannot guarantee the high 16b of dst being zero or sign extended.
+     */
+@@ -80,13 +86,14 @@ is_safe_conv(struct ir3_instruction *instr, type_t src_type, opc_t *src_opc,
+ }
+ 
+ static bool
+-all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
++all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type,
++                   type_t dst_type)
+ {
+    opc_t opc = conv_src->opc;
+    bool first = true;
+    foreach_ssa_use (use, conv_src) {
+-      opc_t new_opc = opc;
+-      if (!is_safe_conv(use, src_type, &new_opc, conv_src))
++      opc_t new_opc = conv_src->opc;
++      if (!is_safe_conv(use, src_type, dst_type, &new_opc, conv_src))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.
+        */
+@@ -210,7 +217,7 @@ try_conversion_folding(struct ir3_instruction *conv,
+ 
+       src->cat1.src_type = conv->cat1.src_type;
+       src->cat1.dst_type = conv->cat1.dst_type;
+-   } else if (!all_uses_safe_conv(src, src_type)) {
++   } else if (!all_uses_safe_conv(src, src_type, conv->cat1.dst_type)) {
+       return false;
+    }
+ 
 diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
@@ -199,6 +330,27 @@ diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compil
           } else {
              /* We need to insert the move at the end of the block */
              struct ir3_block *old_block = ctx->block;
+diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -93,9 +93,15 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+       needs_late_alg = true;
+    }
+ 
+-   /* nir_opt_algebraic() above would have unfused our ffmas, re-fuse them. */
++   /* nir_opt_algebraic() above would have unfused our fmads, re-fuse them.
++    * Loop, since it may also have re-formed fmulz that late fuses into fmadz.
++    */
+    if (needs_late_alg) {
+-      NIR_PASS(progress, ctx->s, nir_opt_algebraic_late);
++      bool late_progress;
++      do {
++         late_progress = false;
++         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
++      } while (late_progress);
+       NIR_PASS(progress, ctx->s, nir_opt_dce);
+    }
+ 
 diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
 --- a/src/freedreno/ir3/ir3_disk_cache.cpp
 +++ b/src/freedreno/ir3/ir3_disk_cache.cpp
@@ -223,6 +375,28 @@ diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_c
     _mesa_blake3_update(&ctx, &compiler->options.uche_trap_base,
                       sizeof(compiler->options.uche_trap_base));
     _mesa_blake3_final(&ctx, blake3);
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1199,6 +1199,18 @@ opt_jump(struct ir3 *ir)
+             continue;
+          struct ir3_block *tblock = jumps[i]->cat0.target;
+          if (&tblock->node == block->node.next) {
++            /* Move the jump's (ss)/(sy) to the other branch, or to a nop if
++             * there is none.
++             */
++            unsigned sync = jumps[i]->flags & (IR3_INSTR_SS | IR3_INSTR_SY);
++            struct ir3_instruction *other = jumps[1 - i];
++            if (other) {
++               other->flags |= sync;
++            } else if (sync) {
++               struct ir3_builder build =
++                  ir3_builder_at(ir3_before_instr(jumps[i]));
++               ir3_NOP(&build)->flags |= sync;
++            }
+             list_delinit(&jumps[i]->node);
+             progress = true;
+             break;
 diff --git a/src/freedreno/ir3/ir3_lexer.l b/src/freedreno/ir3/ir3_lexer.l
 --- a/src/freedreno/ir3/ir3_lexer.l
 +++ b/src/freedreno/ir3/ir3_lexer.l
@@ -260,6 +434,36 @@ diff --git a/src/freedreno/ir3/ir3_lexer.l b/src/freedreno/ir3/ir3_lexer.l
  static size_t yy_input(char *buf, size_t max_size)
  {
    if (!input_buffer)
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -234,6 +234,10 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
+    return true;
+ }
+ 
++/* 8-bit values in ir3 are treated as half-regs containing (undef, low 8 bits).
++ * So, we lower any operations whose results would be affected by the high 8
++ * bits (or ops with a bit count arg, which should be masked to & 7 not & 15).
++ */
+ static unsigned
+ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+ {
+@@ -271,6 +275,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       case nir_op_ushr:
+          return alu->def.bit_size == 8 ? 16 : 0;
+       case nir_op_bitfield_reverse:
++         /* BFREV.B always operates in 32 bits, even with half-reg src and dst */
+          return alu->def.bit_size < 32 ? 32 : 0;
+       case nir_op_ieq:
+       case nir_op_ige:
+@@ -278,6 +283,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       case nir_op_ine:
+       case nir_op_uge:
+       case nir_op_ult:
++      case nir_op_icsel_eqz:
+       case nir_op_bit_count:
+       case nir_op_bitz:
+       case nir_op_bitnz:
 diff --git a/src/freedreno/ir3/ir3_parser_support.c b/src/freedreno/ir3/ir3_parser_support.c
 --- a/src/freedreno/ir3/ir3_parser_support.c
 +++ b/src/freedreno/ir3/ir3_parser_support.c
@@ -297,6 +501,23 @@ diff --git a/src/freedreno/ir3/ir3_parser_support.c b/src/freedreno/ir3/ir3_pars
 +   simple_mtx_unlock(&ir3_parse_mtx);
     return ir;
  }
+diff --git a/src/freedreno/ir3/ir3_ra_predicates.c b/src/freedreno/ir3/ir3_ra_predicates.c
+--- a/src/freedreno/ir3/ir3_ra_predicates.c
++++ b/src/freedreno/ir3/ir3_ra_predicates.c
+@@ -469,9 +469,10 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
+              */
+             if (BITSET_TEST(live_in, pred_def->def->name))
+                *cur_def = *pred_def;
+-         } else if (cur_def->def != pred_def->def) {
+-            /* Different predecessors have different live-out defs in reg so we
+-             * cannot use it as live-in.
++         } else if (cur_def->def != pred_def->def ||
++                    cur_def->reloaded_def != pred_def->reloaded_def) {
++            /* Different predecessors have different live-out defs or reloaded
++             * defs in reg so we cannot use it as live-in.
+              */
+             cur_def->def = NULL;
+             cur_def->reloaded_def = NULL;
 diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
 --- a/src/freedreno/ir3/ir3_shader.c
 +++ b/src/freedreno/ir3/ir3_shader.c
@@ -612,7 +833,34 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
     tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
                    CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
-@@ -3862,15 +3866,22 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+@@ -3379,6 +3383,16 @@ image_is_r8g8(struct tu_image *image)
+       vk_format_get_nr_components(image->vk.format) == 2;
+ }
+ 
++/* Same as image_is_r8g8(), but for the plane being copied, e.g. the UV plane
++ * of NV12 uses the R8G8 layout even though the image's format isn't R8G8.
++ */
++static bool
++image_plane_is_r8g8(struct tu_image *image, VkImageAspectFlags aspect_mask)
++{
++   const struct fdl_layout *layout = &image->layout[tu6_plane_index(image->vk.format, aspect_mask)];
++   return layout->cpp == 2 && util_format_get_nr_components(layout->format) == 2;
++}
++
+ template <chip CHIP>
+ static void
+ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+@@ -3456,7 +3470,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+       src_format = dst_format;
+    } else if (!dst_image->layout[0].tile_mode) {
+       dst_format = src_format;
+-   } else if (image_is_r8g8(src_image) != image_is_r8g8(dst_image)) {
++   } else if (image_plane_is_r8g8(src_image, info->srcSubresource.aspectMask) !=
++              image_plane_is_r8g8(dst_image, info->dstSubresource.aspectMask)) {
+       /* We can't currently copy r8g8 images to/from other cpp=2 images,
+        * due to the different tile layout.
+        */
+@@ -3862,15 +3877,22 @@ copy_buffer(struct tu_cmd_buffer *cmd,
        uint32_t src_x = (src_va & 63) / block_size;
        uint32_t dst_x = (dst_va & 63) / block_size;
        uint32_t width = MIN2(MIN2(blocks, 0x4000 - src_x), 0x4000 - dst_x);
@@ -641,10 +889,70 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     }
  
     ops->teardown(cmd, cs);
+@@ -5704,6 +5726,15 @@ blit_can_resolve(VkFormat format)
+    case VK_FORMAT_R8G8_UINT:
+    case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R8G8_SRGB:
++   /* For 4444 and 1555 blit event store doesn't seem to average samples */
++   case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
++   case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
++   case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
++   case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
++   case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
++   case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
++   case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
++   case VK_FORMAT_A1B5G5R5_UNORM_PACK16:
+       return false;
+    default:
+       break;
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -354,6 +354,33 @@ tu_emit_rt_workaround(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+@@ -286,6 +286,43 @@ tu_emit_vis_stream_patchpoint(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    tu_cs_emit_qw(cs, offset);
+ }
+ 
++/* A simultaneous-use command buffer's vis stream patchpoints are written on
++ * the GPU right before it runs, which the CP misses if it has already
++ * prefetched the IB1 holding them. So emit the patched packets into an IB2,
++ * which is only fetched once it's called. A secondary's are also written on
++ * the GPU when a simultaneous-use primary executes it, which it can't know.
++ */
++static struct tu_cs *
++tu_vis_stream_patch_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs, uint32_t size)
++{
++   if (!(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
++       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY)
++      return cs;
++
++   tu_cs_set_writeable(&cmd->sub_cs, true);
++   tu_cs_begin_sub_stream(&cmd->sub_cs, size, patch_cs);
++   return patch_cs;
++}
++
++static void
++tu_vis_stream_patch_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs)
++{
++   if (patch_cs == cs)
++      return;
++
++   struct tu_cs_entry entry = tu_cs_end_sub_stream(&cmd->sub_cs, patch_cs);
++   tu_cs_set_writeable(&cmd->sub_cs, false);
++   if (entry.size)
++      tu_cs_emit_ib(cs, &entry);
++}
++
++template <chip CHIP>
++static uint32_t
++tu_vsc_size()
++{
++   return CHIP == A6XX ? 9 : 10;
++}
++
+ template <chip CHIP>
+ static void
+ tu_emit_vsc(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+@@ -354,6 +391,33 @@ tu_emit_rt_workaround(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
     tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_RT_WA_END);
  }
  
@@ -678,7 +986,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  template <chip CHIP>
  static void
  tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
-@@ -363,6 +390,10 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+@@ -363,6 +427,10 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
     BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
     cache->flush_bits = 0;
  
@@ -689,25 +997,28 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (TU_DEBUG(FLUSHALL))
        flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
  
-@@ -371,6 +402,17 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+@@ -371,6 +439,20 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
                   TU_CMD_FLAG_WAIT_FOR_IDLE |
                   TU_CMD_FLAG_WAIT_FOR_ME;
  
-+   /* A690 needs prior work to be idle before CCU maintenance. The wait
-+    * below still orders the cache events against subsequent work.
++   /* A690 pre-CCU workaround. Keep the wait after the cache events
++    * independent of this switch.
 +    */
 +   if (CHIP == A6XX && cmd_buffer->device->physical_device->dev_id.gpu_id == 690 &&
 +       (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) &&
 +       (flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
 +                   TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
 +                   TU_CMD_FLAG_CCU_CLEAN_DEPTH |
-+                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)))
-+      tu_cs_emit_wfi(cs);
++                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH))) {
++      static const bool pre_ccu_wfi = debug_get_bool_option("TU_A690_CCU_WFI", true);
++      if (pre_ccu_wfi)
++         tu_cs_emit_wfi(cs);
++   }
 +
     /* Experiments show that invalidating CCU while it still has data in it
      * doesn't work, so make sure to always flush before invalidating in case
      * any data remains that hasn't yet been made available through a barrier.
-@@ -629,7 +671,8 @@ void
+@@ -629,7 +711,8 @@ void
  tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
  {
     if (!cmd_buffer->state.renderpass_cache.flush_bits &&
@@ -717,7 +1028,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
  
     struct tu_cs *cs = &cmd_buffer->draw_cs;
-@@ -727,7 +770,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+@@ -727,7 +810,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .color_offset = color_offset
        ));
     } else if (CHIP == A6XX) {
@@ -726,7 +1037,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
           .gmem_fast_clear_disable =
              !dev->physical_device->info->props.has_gmem_fast_clear,
           .concurrent_resolve =
-@@ -738,7 +781,24 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
+@@ -738,7 +821,24 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
           .depth_offset = depth_offset,
           .color_cache_size = color_cache_size,
           .color_offset = color_offset
@@ -748,11 +1059,11 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +      if (m > 0) {
 +         reg.value = (reg.value & ~(3u << 2)) | ((uint32_t)(m & 3) << 2);
 +      }
-+      tu_cs_emit_write_reg(cs, REG_A6XX_RB_CCU_CNTL, reg.value);
++      tu_cs_emit_write_reg(cs, reg.reg, reg.value);
     }
  }
  
-@@ -1412,6 +1472,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+@@ -1412,6 +1512,14 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
        return true;
     }
  
@@ -767,7 +1078,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return vsc->binning_possible && vsc->binning_useful;
  }
  
-@@ -1488,6 +1556,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+@@ -1488,6 +1596,31 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
        return true;
     }
  
@@ -799,7 +1110,34 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_autotune::render_mode optimal_mode =
        cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
  
-@@ -2326,6 +2419,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+@@ -1601,13 +1734,10 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
+    tu_set_render_mode<CHIP>(cs, { .mode = RM6_BIN_RENDER_START, .uses_gmem = true });
+ 
+    if (CHIP == A6XX && cmd->device->physical_device->has_preemption) {
+-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-         tu_cs_set_writeable(cs, true);
+-
+-      tu_emit_vsc<CHIP>(cmd, &cmd->cs);
+-
+-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-         tu_cs_set_writeable(cs, false);
++      struct tu_cs patch_cs;
++      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
++      tu_emit_vsc<CHIP>(cmd, vsc_cs);
++      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+    }
+ 
+    unsigned views = tu_fdm_num_layers(cmd);
+@@ -2222,7 +2352,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+                         ? A6XX_SP_CHICKEN_BITS_EOLM_ENABLE
+                         : 0);
+             break;
+-         case REG_A7XX_SP_CHICKEN_BITS_2:
++         case SP_CHICKEN_BITS_2(A7XX).reg:
+             if (phys_dev->info->props.has_independent_icache_miss &&
+                 dev->instance->drirc.perf.independent_icache_miss)
+                value |= A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS;
+@@ -2326,6 +2456,11 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
           tu_cs_emit_regs(cs, RB_UNKNOWN_8E09(CHIP, 0x7));
           tu_cond_exec_end(cs);
        }
@@ -811,7 +1149,149 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     if (CHIP == A7XX) {
-@@ -6598,6 +6696,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+@@ -3654,13 +3789,10 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+        * emits the preamble lazily. We chose the per-bin approach but blob's
+        * should be a better one.
+        */
+-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-         tu_cs_set_writeable(cs, true);
+-
+-      tu_emit_vsc<CHIP>(cmd, cs);
+-
+-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-         tu_cs_set_writeable(cs, false);
++      struct tu_cs patch_cs;
++      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
++      tu_emit_vsc<CHIP>(cmd, vsc_cs);
++      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+ 
+       tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
+                               {
+@@ -3707,17 +3839,17 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+        * preemption. On a7xx this is considered part of the vis stream that
+        * requires a patchpoint.
+        */
+-      if (CHIP >= A7XX &&
+-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+-         tu_cs_set_writeable(cs, true);
++      struct tu_cs patch_cs;
++      struct tu_cs *vsc_cs = CHIP >= A7XX ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 4) : cs;
+ 
+-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
+-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
+-                     CP_REG_TO_MEM_0_CNT(32));
++      tu_cs_emit_pkt7(vsc_cs, CP_REG_TO_MEM, 3);
++      tu_cs_emit(vsc_cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) | CP_REG_TO_MEM_0_CNT(32));
+       if (CHIP >= A7XX)
+-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
++         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+       else
+-         tu_cs_emit_qw(cs, global_iova(cmd, vsc_state));
++         tu_cs_emit_qw(vsc_cs, global_iova(cmd, vsc_state));
++
++      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+ 
+       if (CHIP >= A7XX) {
+          uint32_t num_vsc_pipes = phys_dev->info->num_vsc_pipes;
+@@ -3753,20 +3885,22 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+             /* Wait for the BV to be done for this render pass. */
+             tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
+             tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV));
+-
+-            /* Emit vis stream on BR */
+-            tu_emit_vsc<CHIP>(cmd, cs);
+          }
+ 
+-         tu_cs_emit_pkt7(cs, CP_MEM_TO_OC_MEM, 4);
+-         tu_cs_emit(cs, num_vsc_pipes); /* count */
+-         tu_cs_emit(cs, 0); /* offset */
+-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
+-      }
++         /* The VSC and CP_MEM_TO_OC_MEM */
++         vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>() + 5);
+ 
+-      if (CHIP >= A7XX &&
+-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+-         tu_cs_set_writeable(cs, false);
++         /* Emit vis stream on BR */
++         if (use_binning)
++            tu_emit_vsc<CHIP>(cmd, vsc_cs);
++
++         tu_cs_emit_pkt7(vsc_cs, CP_MEM_TO_OC_MEM, 4);
++         tu_cs_emit(vsc_cs, num_vsc_pipes); /* count */
++         tu_cs_emit(vsc_cs, 0);             /* offset */
++         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
++
++         tu_vis_stream_patch_end(cmd, cs, vsc_cs);
++      }
+    } else if (CHIP >= A7XX) {
+       /* Earlier we disabled concurrent binning to make LRZ fast-clear work
+        * with no HW binning, now re-enable it while staying on BR.
+@@ -4199,6 +4333,20 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
++
++   if (CHIP == A6XX && cmd_buffer->state.lrz.image_view &&
++       cmd_buffer->device->physical_device->dev_id.gpu_id == 690) {
++      const auto &props = cmd_buffer->device->physical_device->info->props;
++      if (props.enable_lrz_fast_clear || props.has_lrz_dir_tracking ||
++          props.has_lrz_feedback) {
++         static const char *const mode =
++            debug_get_option("TU_A690_LRZ_SYNC_MODE", "flush_wfi");
++         if (!strcmp(mode, "rb_done"))
++            tu_emit_event_write<CHIP>(cmd_buffer, &cmd_buffer->cs, FD_RB_DONE);
++         else if (strcmp(mode, "off"))
++            tu_cs_emit_wfi(&cmd_buffer->cs);
++      }
++   }
+ }
+ 
+ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
+@@ -6557,8 +6705,12 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+          /* If this cmdbuf itself can be used multiple times in a submit then
+           * its patchpoint will also be updated on the GPU.
+           */
+-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-            tu_cs_set_writeable(cs, true);
++         uint32_t patchpoint_count =
++            util_dynarray_num_elements(&secondary->vis_stream_patchpoints, struct tu_vis_stream_patchpoint);
++         struct tu_cs patch_cs;
++         struct tu_cs *write_cs = simultaneous_use && patchpoint_count
++                                     ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 5 * patchpoint_count)
++                                     : cs;
+ 
+          util_dynarray_foreach (&secondary->vis_stream_patchpoints,
+                                 struct tu_vis_stream_patchpoint,
+@@ -6568,20 +6720,19 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+             patchpoint.render_pass_idx += cmd->state.tile_render_pass_count;
+ 
+             if (simultaneous_use) {
+-               tu_cs_reserve_space(cs, 5);
+-               tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+-               tu_cs_emit_qw(cs, patchpoint.iova);
+-               patchpoint.iova = tu_cs_get_cur_iova(cs);
+-               patchpoint.data = cs->cur;
+-               tu_cs_emit_qw(cs, 0);
++               tu_cs_reserve_space(write_cs, 5);
++               tu_cs_emit_pkt7(write_cs, CP_MEM_WRITE, 4);
++               tu_cs_emit_qw(write_cs, patchpoint.iova);
++               patchpoint.iova = tu_cs_get_cur_iova(write_cs);
++               patchpoint.data = write_cs->cur;
++               tu_cs_emit_qw(write_cs, 0);
+             }
+ 
+             util_dynarray_append(&cmd->vis_stream_patchpoints,
+                                  patchpoint);
+          }
+ 
+-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+-            tu_cs_set_writeable(cs, false);
++         tu_vis_stream_patch_end(cmd, cs, write_cs);
+ 
+          if (simultaneous_use) {
+             tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+@@ -6598,6 +6749,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
           cmd->state.tile_render_pass_count +=
              secondary->state.tile_render_pass_count;
           cmd->vsc_size = MAX2(cmd->vsc_size, secondary->vsc_size);
@@ -819,7 +1299,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
           switch (secondary->state.suspend_resume) {
           case SR_NONE:
-@@ -7179,6 +7278,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+@@ -7179,6 +7331,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
     cmd->state.pass = pass;
     cmd->state.subpass = pass->subpasses;
     cmd->state.framebuffer = fb;
@@ -827,7 +1307,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderPassBegin->renderArea,
                        pRenderPassBegin->pNext);
     cmd->state.fdm_per_layer = pass->has_layered_fdm;
-@@ -7311,6 +7411,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7311,6 +7464,7 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
@@ -835,7 +1315,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     tu_set_render_area(cmd, &pRenderingInfo->renderArea,
                        pRenderingInfo->pNext);
     cmd->state.fdm_per_layer =
-@@ -7624,13 +7725,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+@@ -7624,13 +7778,13 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
                      const struct tu_subpass *subpass,
                      const struct tu_subpass *new_subpass)
  {
@@ -853,7 +1333,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        return;
     }
  
-@@ -7639,6 +7740,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
+@@ -7639,6 +7793,22 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
      * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
      * so if they become active again, we reuse its old state.
      */
@@ -876,7 +1356,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     if (new_subpass->depth_stencil_attachment.attachment != subpass->depth_stencil_attachment.attachment) {
        tu_lrz_disable_during_renderpass<CHIP>(cmd, "Depth/stencil attachment changed between subpasses");
     }
-@@ -8248,8 +8365,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
+@@ -8248,8 +8418,7 @@ tu_fs_reads_dynamic_ds_input_attachment(struct tu_cmd_buffer *cmd,
     uint8_t depth_att = cmd->vk.dynamic_graphics_state.ial.depth_att;
     if (depth_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
@@ -886,7 +1366,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     return fs->fs.dynamic_input_attachments_used & (1u << depth_idx);
  }
  
-@@ -9842,7 +9958,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -9842,7 +10011,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -903,7 +1383,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint16_t *local_size = shader->variant->local_size;
     const uint32_t *num_groups = info->blocks;
-@@ -9961,8 +10085,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -9961,8 +10138,19 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
                                                        .localsizez = last_local_size[2] - 1));
        }
     } else {
@@ -924,13 +1404,17 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                                                .localsizex = local_size[0] - 1,
                                                .localsizey = local_size[1] - 1,
                                                .localsizez = local_size[2] - 1),
-@@ -10034,6 +10169,10 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10034,6 +10222,14 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
        trace_end_compute(&cmd->trace, cs);
     }
  
-+   /* Finish A690 dispatches before later graphics state or LRZ events. */
-+   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690)
-+      tu_cs_emit_wfi(cs);
++   /* Finish A690 dispatches before later graphics state or LRZ events by default. */
++   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690) {
++      static const bool compute_wfi =
++         debug_get_bool_option("TU_A690_COMPUTE_WFI", true);
++      if (compute_wfi)
++         tu_cs_emit_wfi(cs);
++   }
 +
     /* For the workaround above, because it's using the "wrong" context for
      * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
@@ -1154,13 +1638,12 @@ diff --git a/src/freedreno/vulkan/tu_descriptor_set.h b/src/freedreno/vulkan/tu_
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -125,6 +125,21 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+@@ -125,6 +125,20 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
     _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
     _mesa_blake3_update(&ctx, &device->compiler_options,
                         sizeof(device->compiler_options));
 +   {
 +      const char *ep_ps = getenv("TU_EARLY_PREAMBLE_PS");
-+      const char *ep_all = getenv("TU_EARLY_PREAMBLE");
 +      const char *t128 = getenv("TU_FORCE_THREAD128");
 +      const char *csdim = getenv("TU_CS_DIM_AUTO");
 +      bool ep_ps_on = ep_ps && ep_ps[0] ? (atoi(ep_ps) != 0) : false;
@@ -1176,7 +1659,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     _mesa_blake3_final(&ctx, blake3);
  
     memcpy(uuid, blake3, VK_UUID_SIZE);
-@@ -161,6 +176,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+@@ -161,6 +175,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
  #ifdef VK_USE_PLATFORM_WAYLAND_KHR
     .KHR_wayland_surface                 = true,
  #endif
@@ -1186,7 +1669,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #ifdef VK_USE_PLATFORM_XCB_KHR
     .KHR_xcb_surface                     = true,
  #endif
-@@ -268,7 +286,7 @@ get_device_extensions(const struct tu_physical_device *device,
+@@ -268,7 +285,7 @@ get_device_extensions(const struct tu_physical_device *device,
        .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
        .KHR_pipeline_executable_properties = true,
        .KHR_pipeline_library = true,
@@ -1195,7 +1678,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
-@@ -648,7 +666,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+@@ -648,7 +665,7 @@ tu_get_features(struct tu_physical_device *pdevice,
     /* VK_KHR_pipeline_executable_properties */
     features->pipelineExecutableInfo = true;
  
@@ -1204,7 +1687,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     /* VK_KHR_present_id */
     features->presentId = true;
  
-@@ -897,11 +915,13 @@ tu_get_features(struct tu_physical_device *pdevice,
+@@ -897,11 +914,13 @@ tu_get_features(struct tu_physical_device *pdevice,
     /* VK_KHR_swapchain_maintenance1 */
     features->swapchainMaintenance1 = true;
  
@@ -1218,7 +1701,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #endif
  
     /* VK_EXT_texel_buffer_alignment */
-@@ -971,9 +991,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
+@@ -971,9 +990,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
  {
     memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
     memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
@@ -1237,7 +1720,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     p->subgroupSize = tu_subgroup_size(pdevice);
     p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-@@ -1312,8 +1338,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
+@@ -1312,8 +1337,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
        pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
     props->strictLines = !pdevice->info->props.is_a702;
     props->standardSampleLocations = true;
@@ -1248,11 +1731,17 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     props->nonCoherentAtomSize = 64;
  
     props->apiVersion =
-@@ -1744,6 +1770,48 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1744,6 +1769,54 @@ tu_physical_device_init(struct tu_physical_device *device,
     case 7:
     case 8: {
        device->dev_info = info;
 +      if (device->dev_id.gpu_id == 690) {
++         device->dev_info.props.enable_lrz_fast_clear =
++            debug_get_bool_option("TU_A690_LRZ_FAST_CLEAR", device->dev_info.props.enable_lrz_fast_clear);
++         device->dev_info.props.has_lrz_dir_tracking =
++            debug_get_bool_option("TU_A690_LRZ_DIR_TRACKING", device->dev_info.props.has_lrz_dir_tracking);
++         device->dev_info.props.has_lrz_feedback =
++            debug_get_bool_option("TU_A690_LRZ_FEEDBACK", device->dev_info.props.has_lrz_feedback);
 +         if (debug_get_bool_option("TU_A690_NATIVE_REGS", false)) {
 +            for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
 +               if (!device->dev_info.magic_raw[i].reg)
@@ -1297,7 +1786,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->info = &device->dev_info;
  
        device->usable_gmem_size_gmem =
-@@ -1773,7 +1841,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1773,7 +1846,10 @@ tu_physical_device_init(struct tu_physical_device *device,
        goto fail_free_name;
     }
  
@@ -1309,7 +1798,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     device->level1_dcache_size = util_cache_granularity();
     device->has_cached_non_coherent_memory =
-@@ -1924,7 +1995,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
+@@ -1924,7 +2000,8 @@ tu_physical_device_finish(struct tu_physical_device *device)
     tu_wsi_finish(device);
  #endif
  
@@ -1319,7 +1808,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (device->master_fd != -1)
        close(device->master_fd);
  
-@@ -3049,7 +3121,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3049,7 +3126,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
      * is set, we pre-allocate a large VSC space so that performance testing can
      * get real data for GMEM without having to loop frames too many times.
      */
@@ -1328,7 +1817,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
        device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
     } else {
-@@ -3074,12 +3146,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3074,12 +3151,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
     }
  
     tu_bo_suballocator_init(&device->event_suballoc, device,
@@ -1343,7 +1832,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                            TU_BO_ALLOC_ALLOW_DUMP),
        "vis_stream_suballoc");
-@@ -3221,6 +3293,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3221,6 +3298,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
@@ -1351,7 +1840,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3228,6 +3301,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3228,6 +3306,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -1359,7 +1848,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3989,14 +4063,16 @@ sync_cache(VkDevice _device,
+@@ -3989,14 +4068,16 @@ sync_cache(VkDevice _device,
  {
     VK_FROM_HANDLE(tu_device, device, _device);
  
@@ -1382,6 +1871,15 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        tu_bo_sync_cache(device, mem->bo, ranges[i].offset, ranges[i].size, op);
     }
  
+@@ -4288,7 +4369,7 @@ tu_CreateFramebuffer(VkDevice _device,
+                struct fdl_lrz_fdm_extra_size extra_size =
+                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
+                      device->physical_device->info, image_info->width,
+-                     image_info->height, pass->attachments[0].samples,
++                     image_info->height, pass->attachments[i].samples,
+                      image_info->layerCount);
+                framebuffer->max_tile_w_constraint = extra_size.extra_width;
+                framebuffer->max_tile_h_constraint = extra_size.extra_height;
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
@@ -3335,7 +3833,18 @@ new file mode 100644
 diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
 --- a/src/freedreno/vulkan/tu_lrz.cc
 +++ b/src/freedreno/vulkan/tu_lrz.cc
-@@ -1208,7 +1208,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
+@@ -350,7 +350,9 @@ tu_lrz_init_secondary(struct tu_cmd_buffer *cmd,
+     * the normal case and enable fast clear even if the depth image doesn't
+     * support it.
+     */
+-   cmd->state.lrz.fast_clear = true;
++   cmd->state.lrz.fast_clear =
++      cmd->device->physical_device->info->props.enable_lrz_fast_clear &&
++      !TU_DEBUG(NOLRZFC);
+ 
+    /* These are not used inside secondaries */
+    cmd->state.lrz.image_view = NULL;
+@@ -1208,7 +1210,7 @@ tu_has_potential_stencil_feedback_loop(struct tu_cmd_buffer *cmd, const struct t
     if (stencil_att == MESA_VK_ATTACHMENT_UNUSED)
        return false;
  
@@ -3344,7 +3853,7 @@ diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
     return fs->fs.dynamic_input_attachments_used & (1u << stencil_idx);
  }
  
-@@ -1520,17 +1520,33 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+@@ -1520,17 +1522,33 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
      * enable LRZ write.  But this would cause early-z/lrz to discard
      * fragments from draw A which should be visible due to draw B.
      */
@@ -3615,7 +4124,23 @@ diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipel
        }
  
        keys[MESA_SHADER_FRAGMENT].read_only_input_attachments =
-@@ -2343,7 +2353,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+@@ -2129,6 +2139,15 @@ done:
+       }
+    }
+ 
++   /* A complete pipeline may not have FS at all, which is allowed when rasterizer discard is statically enabled. */
++   if (pipeline->type == TU_PIPELINE_GRAPHICS && !shaders[MESA_SHADER_FRAGMENT]) {
++      assert(builder->graphics_state.rs && builder->graphics_state.rs->rasterizer_discard_enable &&
++             !BITSET_TEST(builder->graphics_state.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE));
++      shaders[MESA_SHADER_FRAGMENT] =
++         builder->fragment_density_map ? builder->device->empty_fs_fdm : builder->device->empty_fs;
++      vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_FRAGMENT]->base);
++   }
++
+    if (shaders[MESA_SHADER_VERTEX]) {
+       const struct ir3_shader_variant *vs =
+          shaders[MESA_SHADER_VERTEX]->variant;
+@@ -2343,7 +2362,7 @@ tu_emit_program_state(struct tu_cs *sub_cs,
           }
  
           for (unsigned i = 0; i < MAX_SETS; i++) {
@@ -3793,7 +4318,7 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
        return result;
     }
  
-@@ -3409,6 +3419,7 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
+@@ -3409,11 +3419,15 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
     vk_pipeline_cache_object_init(&dev->vk, &shader->base,
                                   &tu_shader_ops, obj_key_data, key_size);
  
@@ -3801,7 +4326,31 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
     shader->const_state.fdm_ubo.idx = -1;
     shader->const_state.dynamic_offsets_ubo.idx = -1;
     shader->const_state.inline_uniforms_ubo.idx = -1;
-@@ -4140,10 +4151,10 @@ tu_empty_shader_create(struct tu_device *dev,
+    shader->const_state.bindless_base_addrs_ubo.idx = -1;
+ 
++   for (unsigned i = 0; i < MAX_SETS; i++)
++      shader->dynamic_descriptor_sizes[i] = -1;
++
+    return shader;
+ }
+ 
+@@ -3648,10 +3662,13 @@ tu_lower_nir(struct tu_device *dev,
+       nir_shader_gather_xfb_info(nir);
+ 
+    {
+-      /* Lower 64b push constants before lowering IO. */
++      /* Lower push constant and UBO access sizes before lowering IO, because
++       * tu_lower_io() turns push constants and inline uniform blocks into
++       * const file loads, which can only load whole 32-bit components.
++       */
+       nir_lower_mem_access_bit_sizes_options options = {
+          .callback = ir3_mem_access_size_align,
+-         .modes = nir_var_mem_push_const,
++         .modes = nir_var_mem_push_const | nir_var_mem_ubo,
+       };
+ 
+       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &options);
+@@ -4140,10 +4157,10 @@ tu_empty_shader_create(struct tu_device *dev,
     if (!shader)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
  
@@ -3814,7 +4363,17 @@ diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.
  
     if (result != VK_SUCCESS) {
        vk_free(&dev->vk.alloc, shader);
-@@ -4254,9 +4265,9 @@ tu_shader_destroy(struct tu_device *dev,
+@@ -4185,9 +4202,6 @@ tu_empty_fs_create(struct tu_device *dev, struct tu_shader **shader,
+    if (fragment_density_map && dev->physical_device->info->chip < 7)
+       (*shader)->fs.lrz.status = TU_LRZ_FORCE_DISABLE_LRZ;
+ 
+-   for (unsigned i = 0; i < MAX_SETS; i++)
+-      (*shader)->dynamic_descriptor_sizes[i] = -1;
+-
+    struct ir3_shader *ir3_shader =
+       ir3_shader_from_nir(dev->compiler, fs_b.shader, &options);
+    (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
+@@ -4254,9 +4268,9 @@ tu_shader_destroy(struct tu_device *dev,
     tu_cs_finish(&shader->cs);
     TU_RMV(resource_destroy, dev, &shader->bo);
  
@@ -3919,6 +4478,31 @@ diff --git a/src/freedreno/vulkan/tu_wsi.h b/src/freedreno/vulkan/tu_wsi.h
  #define TU_USE_WSI_PLATFORM
  #endif
  
+diff --git a/src/gallium/drivers/zink/ci/zink-tu-a750-fails.txt b/src/gallium/drivers/zink/ci/zink-tu-a750-fails.txt
+--- a/src/gallium/drivers/zink/ci/zink-tu-a750-fails.txt
++++ b/src/gallium/drivers/zink/ci/zink-tu-a750-fails.txt
+@@ -115,9 +115,6 @@ spec@ext_framebuffer_multisample@alpha-to-coverage-no-draw-buffer-zero 2,Fail
+ spec@ext_framebuffer_multisample@alpha-to-coverage-no-draw-buffer-zero 4,Fail
+ spec@ext_framebuffer_multisample@draw-buffers-alpha-to-coverage 2,Fail
+ spec@ext_framebuffer_multisample@draw-buffers-alpha-to-coverage 4,Fail
+-spec@ext_framebuffer_multisample@formats 2,Fail
+-spec@ext_framebuffer_multisample@formats 4,Fail
+-spec@ext_framebuffer_multisample@formats all_samples,Fail
+ spec@ext_framebuffer_multisample@sample-alpha-to-coverage 2 color,Fail
+ spec@ext_framebuffer_multisample@sample-alpha-to-coverage 4 color,Fail
+ 
+diff --git a/src/microsoft/ci/warp-fails.txt b/src/microsoft/ci/warp-fails.txt
+--- a/src/microsoft/ci/warp-fails.txt
++++ b/src/microsoft/ci/warp-fails.txt
+@@ -5,8 +5,6 @@ dEQP-VK.graphicsfuzz.while-inside-switch,Fail
+ # Appeared after decreasing the fraction
+ dEQP-VK.api.driver_properties.conformance_version,Fail
+ dEQP-VK.info.device_extensions,Fail
+-dEQP-VK.wsi.win32.swapchain.create.composite_alpha,Fail
+-dEQP-VK.wsi.win32.swapchain.simulate_oom.composite_alpha,Fail
+ 
+ # Seen in https://gitlab.freedesktop.org/mesa/mesa/-/pipelines/1364513
+ dEQP-VK.api.device_init.create_instance_name_version.basic,Crash
 diff --git a/src/util/cache_ops.h b/src/util/cache_ops.h
 --- a/src/util/cache_ops.h
 +++ b/src/util/cache_ops.h
@@ -4970,7 +5554,39 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     struct wsi_win32_image     images[0];
  };
  
-@@ -415,15 +452,11 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
+@@ -191,10 +228,19 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+        * expose more than two image per swapchain.
+        */
+       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
++      /* DXGI CreateSwapChainForComposition does not support
++       * DXGI_ALPHA_MODE_STRAIGHT.
++       */
++      caps->surfaceCapabilities.supportedCompositeAlpha =
++         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+    } else {
+       caps->surfaceCapabilities.minImageCount = 1;
+       /* Software callbacke, there is no real maximum */
+       caps->surfaceCapabilities.maxImageCount = 0;
++      /* GDI StretchBlt is opaque-only. */
++      caps->surfaceCapabilities.supportedCompositeAlpha =
++         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    }
+ 
+    caps->surfaceCapabilities.currentExtent = {
+@@ -211,11 +257,6 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
+    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->surfaceCapabilities.maxImageArrayLayers = 1;
+ 
+-   caps->surfaceCapabilities.supportedCompositeAlpha =
+-      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
+-      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
+-      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+-
+    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
+ 
+    VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
+@@ -415,15 +456,11 @@ wsi_win32_surface_get_present_modes(VkIcdSurfaceBase *surface,
                                      uint32_t* pPresentModeCount,
                                      VkPresentModeKHR* pPresentModes)
  {
@@ -4991,7 +5607,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  
     if (pPresentModes == NULL) {
        *pPresentModeCount = array_size;
-@@ -558,6 +591,209 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+@@ -558,6 +595,209 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
     return VK_SUCCESS;
  }
  
@@ -5201,7 +5817,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static VkResult
  wsi_win32_image_init(VkDevice device_h,
                       struct wsi_win32_swapchain *chain,
-@@ -574,32 +810,9 @@ wsi_win32_image_init(VkDevice device_h,
+@@ -574,32 +814,9 @@ wsi_win32_image_init(VkDevice device_h,
     chain->wnd = win32_surface->hwnd;
     image->chain = chain;
  
@@ -5237,7 +5853,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     return VK_SUCCESS;
  }
  
-@@ -625,10 +838,40 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+@@ -625,10 +842,40 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
     struct wsi_win32_swapchain *chain =
        (struct wsi_win32_swapchain *) drv_chain;
  
@@ -5279,7 +5895,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  
     if (chain->surface->current_swapchain == chain)
        chain->surface->current_swapchain = NULL;
-@@ -655,19 +898,30 @@ wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
+@@ -655,19 +902,30 @@ wsi_win32_get_wsi_image(struct wsi_swapchain *drv_chain,
     return &chain->images[image_index].base;
  }
  
@@ -5320,7 +5936,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  }
  
  static VkResult
-@@ -677,14 +931,15 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
+@@ -677,14 +935,15 @@ wsi_win32_release_images(struct wsi_swapchain *drv_chain,
     struct wsi_win32_swapchain *chain =
        (struct wsi_win32_swapchain *)drv_chain;
  
@@ -5339,7 +5955,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     }
  
     return VK_SUCCESS;
-@@ -709,6 +964,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+@@ -709,6 +968,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
                                          const VkAcquireNextImageInfoKHR *info,
                                          uint32_t *out_image_index)
  {
@@ -5348,7 +5964,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     if (wsi_win32_find_idle_image(chain, out_image_index))
        return VK_SUCCESS;
  
-@@ -721,6 +978,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
+@@ -721,6 +982,8 @@ wsi_win32_acquire_idle_cpu_image_locked(struct wsi_win32_swapchain *chain,
     do {
        int ret = u_cnd_monotonic_timedwait(
           &chain->acquire_cond, &chain->acquire_mutex, &abs_timespec);
@@ -5357,7 +5973,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
        if (ret == thrd_timedout)
           return VK_TIMEOUT;
        else if (ret != thrd_success)
-@@ -742,6 +1001,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
+@@ -742,6 +1005,21 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
     return result;
  }
  
@@ -5379,7 +5995,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static VkResult
  wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                               const VkAcquireNextImageInfoKHR *info,
-@@ -750,9 +1024,12 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+@@ -750,9 +1028,12 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
     struct wsi_win32_swapchain *chain =
        (struct wsi_win32_swapchain *)drv_chain;
  
@@ -5395,7 +6011,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  
     /* acquire timeout has to be explicitly handled for sw wsi */
     if (!chain->dxgi)
-@@ -818,11 +1095,220 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -818,11 +1099,220 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
        chain->surface->current_swapchain = chain;
     }
  
@@ -5618,7 +6234,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static VkResult
  wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                          uint32_t image_index,
-@@ -838,20 +1324,35 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -838,20 +1328,35 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
  
@@ -5664,7 +6280,17 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  }
  
  static VkResult
-@@ -1000,9 +1501,24 @@ wsi_win32_surface_create_swapchain(
+@@ -874,9 +1379,6 @@ wsi_win32_surface_create_swapchain_dxgi(
+    case VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR:
+       alpha_mode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+       break;
+-   case VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR:
+-      alpha_mode = DXGI_ALPHA_MODE_STRAIGHT;
+-      break;
+    default:
+       alpha_mode = DXGI_ALPHA_MODE_UNSPECIFIED;
+       break;
+@@ -1000,9 +1502,24 @@ wsi_win32_surface_create_swapchain(
     chain->base.queue_present = wsi_win32_queue_present;
     chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
     chain->extent = create_info->imageExtent;
@@ -5689,7 +6315,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  
     chain->surface = surface;
  
-@@ -1010,6 +1526,8 @@ wsi_win32_surface_create_swapchain(
+@@ -1010,6 +1527,8 @@ wsi_win32_surface_create_swapchain(
        result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
        if (result != VK_SUCCESS)
           goto fail;
@@ -5698,7 +6324,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     }
  
     for (uint32_t image = 0; image < num_images; image++) {
-@@ -1022,6 +1540,32 @@ wsi_win32_surface_create_swapchain(
+@@ -1022,6 +1541,32 @@ wsi_win32_surface_create_swapchain(
        chain->base.image_count++;
     }
  
@@ -5731,7 +6357,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -1109,6 +1653,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -1109,6 +1654,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;
  
@@ -5741,7 +6367,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     if (!wsi_device->sw) {
        wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
        if (!wsi->dxgi.factory) {
-@@ -1157,5 +1704,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+@@ -1157,5 +1705,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
     if (wsi->dxgi.dcomp)
        wsi->dxgi.dcomp->Release();
  

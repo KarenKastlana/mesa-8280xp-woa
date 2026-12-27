@@ -350,7 +350,9 @@ tu_lrz_init_secondary(struct tu_cmd_buffer *cmd,
     * the normal case and enable fast clear even if the depth image doesn't
     * support it.
     */
-   cmd->state.lrz.fast_clear = true;
+   cmd->state.lrz.fast_clear =
+      cmd->device->physical_device->info->props.enable_lrz_fast_clear &&
+      !TU_DEBUG(NOLRZFC);
 
    /* These are not used inside secondaries */
    cmd->state.lrz.image_view = NULL;

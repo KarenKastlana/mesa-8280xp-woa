@@ -286,6 +286,43 @@ tu_emit_vis_stream_patchpoint(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_emit_qw(cs, offset);
 }
 
+/* A simultaneous-use command buffer's vis stream patchpoints are written on
+ * the GPU right before it runs, which the CP misses if it has already
+ * prefetched the IB1 holding them. So emit the patched packets into an IB2,
+ * which is only fetched once it's called. A secondary's are also written on
+ * the GPU when a simultaneous-use primary executes it, which it can't know.
+ */
+static struct tu_cs *
+tu_vis_stream_patch_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs, uint32_t size)
+{
+   if (!(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+      return cs;
+
+   tu_cs_set_writeable(&cmd->sub_cs, true);
+   tu_cs_begin_sub_stream(&cmd->sub_cs, size, patch_cs);
+   return patch_cs;
+}
+
+static void
+tu_vis_stream_patch_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs, struct tu_cs *patch_cs)
+{
+   if (patch_cs == cs)
+      return;
+
+   struct tu_cs_entry entry = tu_cs_end_sub_stream(&cmd->sub_cs, patch_cs);
+   tu_cs_set_writeable(&cmd->sub_cs, false);
+   if (entry.size)
+      tu_cs_emit_ib(cs, &entry);
+}
+
+template <chip CHIP>
+static uint32_t
+tu_vsc_size()
+{
+   return CHIP == A6XX ? 9 : 10;
+}
+
 template <chip CHIP>
 static void
 tu_emit_vsc(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
@@ -402,16 +439,19 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
                  TU_CMD_FLAG_WAIT_FOR_IDLE |
                  TU_CMD_FLAG_WAIT_FOR_ME;
 
-   /* A690 needs prior work to be idle before CCU maintenance. The wait
-    * below still orders the cache events against subsequent work.
+   /* A690 pre-CCU workaround. Keep the wait after the cache events
+    * independent of this switch.
     */
    if (CHIP == A6XX && cmd_buffer->device->physical_device->dev_id.gpu_id == 690 &&
        (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) &&
        (flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
                    TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
                    TU_CMD_FLAG_CCU_CLEAN_DEPTH |
-                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)))
-      tu_cs_emit_wfi(cs);
+                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH))) {
+      static const bool pre_ccu_wfi = debug_get_bool_option("TU_A690_CCU_WFI", true);
+      if (pre_ccu_wfi)
+         tu_cs_emit_wfi(cs);
+   }
 
    /* Experiments show that invalidating CCU while it still has data in it
     * doesn't work, so make sure to always flush before invalidating in case
@@ -798,7 +838,7 @@ emit_rb_ccu_cntl(struct tu_cs *cs, struct tu_device *dev, bool gmem)
       if (m > 0) {
          reg.value = (reg.value & ~(3u << 2)) | ((uint32_t)(m & 3) << 2);
       }
-      tu_cs_emit_write_reg(cs, REG_A6XX_RB_CCU_CNTL, reg.value);
+      tu_cs_emit_write_reg(cs, reg.reg, reg.value);
    }
 }
 
@@ -1694,13 +1734,10 @@ tu6_emit_tile_select(struct tu_cmd_buffer *cmd,
    tu_set_render_mode<CHIP>(cs, { .mode = RM6_BIN_RENDER_START, .uses_gmem = true });
 
    if (CHIP == A6XX && cmd->device->physical_device->has_preemption) {
-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, true);
-
-      tu_emit_vsc<CHIP>(cmd, &cmd->cs);
-
-      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, false);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
+      tu_emit_vsc<CHIP>(cmd, vsc_cs);
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
    }
 
    unsigned views = tu_fdm_num_layers(cmd);
@@ -2315,7 +2352,7 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
                         ? A6XX_SP_CHICKEN_BITS_EOLM_ENABLE
                         : 0);
             break;
-         case REG_A7XX_SP_CHICKEN_BITS_2:
+         case SP_CHICKEN_BITS_2(A7XX).reg:
             if (phys_dev->info->props.has_independent_icache_miss &&
                 dev->instance->drirc.perf.independent_icache_miss)
                value |= A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS;
@@ -3752,13 +3789,10 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * emits the preamble lazily. We chose the per-bin approach but blob's
        * should be a better one.
        */
-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, true);
-
-      tu_emit_vsc<CHIP>(cmd, cs);
-
-       if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-         tu_cs_set_writeable(cs, false);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>());
+      tu_emit_vsc<CHIP>(cmd, vsc_cs);
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
 
       tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
                               {
@@ -3805,17 +3839,17 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
        * preemption. On a7xx this is considered part of the vis stream that
        * requires a patchpoint.
        */
-      if (CHIP >= A7XX &&
-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
-         tu_cs_set_writeable(cs, true);
+      struct tu_cs patch_cs;
+      struct tu_cs *vsc_cs = CHIP >= A7XX ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 4) : cs;
 
-      tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
-      tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
-                     CP_REG_TO_MEM_0_CNT(32));
+      tu_cs_emit_pkt7(vsc_cs, CP_REG_TO_MEM, 3);
+      tu_cs_emit(vsc_cs, CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) | CP_REG_TO_MEM_0_CNT(32));
       if (CHIP >= A7XX)
-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
+         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
       else
-         tu_cs_emit_qw(cs, global_iova(cmd, vsc_state));
+         tu_cs_emit_qw(vsc_cs, global_iova(cmd, vsc_state));
+
+      tu_vis_stream_patch_end(cmd, cs, vsc_cs);
 
       if (CHIP >= A7XX) {
          uint32_t num_vsc_pipes = phys_dev->info->num_vsc_pipes;
@@ -3851,20 +3885,22 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
             /* Wait for the BV to be done for this render pass. */
             tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 1);
             tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV));
-
-            /* Emit vis stream on BR */
-            tu_emit_vsc<CHIP>(cmd, cs);
          }
 
-         tu_cs_emit_pkt7(cs, CP_MEM_TO_OC_MEM, 4);
-         tu_cs_emit(cs, num_vsc_pipes); /* count */
-         tu_cs_emit(cs, 0); /* offset */
-         tu_emit_vis_stream_patchpoint(cmd, cs, cmd->vsc_state_offset);
-      }
+         /* The VSC and CP_MEM_TO_OC_MEM */
+         vsc_cs = tu_vis_stream_patch_begin(cmd, cs, &patch_cs, tu_vsc_size<CHIP>() + 5);
 
-      if (CHIP >= A7XX &&
-          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
-         tu_cs_set_writeable(cs, false);
+         /* Emit vis stream on BR */
+         if (use_binning)
+            tu_emit_vsc<CHIP>(cmd, vsc_cs);
+
+         tu_cs_emit_pkt7(vsc_cs, CP_MEM_TO_OC_MEM, 4);
+         tu_cs_emit(vsc_cs, num_vsc_pipes); /* count */
+         tu_cs_emit(vsc_cs, 0);             /* offset */
+         tu_emit_vis_stream_patchpoint(cmd, vsc_cs, cmd->vsc_state_offset);
+
+         tu_vis_stream_patch_end(cmd, cs, vsc_cs);
+      }
    } else if (CHIP >= A7XX) {
       /* Earlier we disabled concurrent binning to make LRZ fast-clear work
        * with no HW binning, now re-enable it while staying on BR.
@@ -4297,6 +4333,20 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
    else
       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+
+   if (CHIP == A6XX && cmd_buffer->state.lrz.image_view &&
+       cmd_buffer->device->physical_device->dev_id.gpu_id == 690) {
+      const auto &props = cmd_buffer->device->physical_device->info->props;
+      if (props.enable_lrz_fast_clear || props.has_lrz_dir_tracking ||
+          props.has_lrz_feedback) {
+         static const char *const mode =
+            debug_get_option("TU_A690_LRZ_SYNC_MODE", "flush_wfi");
+         if (!strcmp(mode, "rb_done"))
+            tu_emit_event_write<CHIP>(cmd_buffer, &cmd_buffer->cs, FD_RB_DONE);
+         else if (strcmp(mode, "off"))
+            tu_cs_emit_wfi(&cmd_buffer->cs);
+      }
+   }
 }
 
 static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
@@ -6655,8 +6705,12 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          /* If this cmdbuf itself can be used multiple times in a submit then
           * its patchpoint will also be updated on the GPU.
           */
-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-            tu_cs_set_writeable(cs, true);
+         uint32_t patchpoint_count =
+            util_dynarray_num_elements(&secondary->vis_stream_patchpoints, struct tu_vis_stream_patchpoint);
+         struct tu_cs patch_cs;
+         struct tu_cs *write_cs = simultaneous_use && patchpoint_count
+                                     ? tu_vis_stream_patch_begin(cmd, cs, &patch_cs, 5 * patchpoint_count)
+                                     : cs;
 
          util_dynarray_foreach (&secondary->vis_stream_patchpoints,
                                 struct tu_vis_stream_patchpoint,
@@ -6666,20 +6720,19 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
             patchpoint.render_pass_idx += cmd->state.tile_render_pass_count;
 
             if (simultaneous_use) {
-               tu_cs_reserve_space(cs, 5);
-               tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
-               tu_cs_emit_qw(cs, patchpoint.iova);
-               patchpoint.iova = tu_cs_get_cur_iova(cs);
-               patchpoint.data = cs->cur;
-               tu_cs_emit_qw(cs, 0);
+               tu_cs_reserve_space(write_cs, 5);
+               tu_cs_emit_pkt7(write_cs, CP_MEM_WRITE, 4);
+               tu_cs_emit_qw(write_cs, patchpoint.iova);
+               patchpoint.iova = tu_cs_get_cur_iova(write_cs);
+               patchpoint.data = write_cs->cur;
+               tu_cs_emit_qw(write_cs, 0);
             }
 
             util_dynarray_append(&cmd->vis_stream_patchpoints,
                                  patchpoint);
          }
 
-         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
-            tu_cs_set_writeable(cs, false);
+         tu_vis_stream_patch_end(cmd, cs, write_cs);
 
          if (simultaneous_use) {
             tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
@@ -10169,9 +10222,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       trace_end_compute(&cmd->trace, cs);
    }
 
-   /* Finish A690 dispatches before later graphics state or LRZ events. */
-   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690)
-      tu_cs_emit_wfi(cs);
+   /* Finish A690 dispatches before later graphics state or LRZ events by default. */
+   if (CHIP == A6XX && cmd->device->physical_device->dev_id.gpu_id == 690) {
+      static const bool compute_wfi =
+         debug_get_bool_option("TU_A690_COMPUTE_WFI", true);
+      if (compute_wfi)
+         tu_cs_emit_wfi(cs);
+   }
 
    /* For the workaround above, because it's using the "wrong" context for
     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
