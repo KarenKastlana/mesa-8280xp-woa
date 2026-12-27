@@ -17,6 +17,7 @@
 
 #ifdef TU_HAS_WDDM
 bool tu_wddm_external_image_supported(const struct tu_physical_device *physical,
+                                      VkExternalMemoryHandleTypeFlags handle,
                                       VkFormat format, VkImageType type,
                                       VkImageTiling tiling, VkImageCreateFlags flags,
                                       VkImageUsageFlags usage);

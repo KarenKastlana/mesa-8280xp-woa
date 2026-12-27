@@ -22,7 +22,7 @@ struct tu_buffer
 {
    struct vk_buffer vk;
 #ifdef TU_HAS_WDDM
-   bool wddm_external;
+   VkExternalMemoryHandleTypeFlags wddm_external;
 #endif
 
    union {

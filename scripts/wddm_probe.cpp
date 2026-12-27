@@ -26,6 +26,9 @@ struct Session {
     D3DDDI_MAPGPUVIRTUALADDRESS map{};
     D3DKMT_CREATESYNCHRONIZATIONOBJECT2 fence{};
     bool locked = false;
+    D3DDDI_ALLOCATIONINFO2 host_info{};
+    D3DDDI_MAPGPUVIRTUALADDRESS host_map{};
+    void *host = nullptr;
     bool close() {
         bool ok = true;
         if (fence.hSyncObject) {
@@ -56,6 +59,23 @@ struct Session {
             ok &= check("destroy allocation", D3DKMTDestroyAllocation2(&d));
             info.hAllocation = 0;
         }
+        if (host_map.VirtualAddress) {
+            D3DKMT_FREEGPUVIRTUALADDRESS f{};
+            f.hAdapter = adapter.hAdapter;
+            f.BaseAddress = host_map.VirtualAddress;
+            f.Size = host_map.SizeInPages * 4096;
+            ok &= check("free host VA", D3DKMTFreeGpuVirtualAddress(&f));
+            host_map.VirtualAddress = 0;
+        }
+        if (host_info.hAllocation) {
+            D3DKMT_DESTROYALLOCATION2 d{};
+            d.hDevice = device.hDevice;
+            d.phAllocationList = &host_info.hAllocation;
+            d.AllocationCount = 1;
+            d.Flags.SynchronousDestroy = 1;
+            ok &= check("destroy host allocation", D3DKMTDestroyAllocation2(&d));
+            host_info.hAllocation = 0;
+        }
         if (context.hContext) {
             D3DKMT_DESTROYCONTEXT c{context.hContext};
             ok &= check("destroy context", D3DKMTDestroyContext(&c));
@@ -70,6 +90,10 @@ struct Session {
             D3DKMT_DESTROYDEVICE d{device.hDevice};
             ok &= check("destroy device", D3DKMTDestroyDevice(&d));
             device.hDevice = 0;
+        }
+        if (host) {
+            ok &= !!VirtualFree(host, 0, MEM_RELEASE);
+            host = nullptr;
         }
         if (adapter.hAdapter) {
             D3DKMT_CLOSEADAPTER a{adapter.hAdapter};
@@ -93,7 +117,7 @@ struct Session {
     }
 };
 
-static int run(IDXGIAdapter1 *gpu, LUID luid, bool memory, bool submit) {
+static int run(IDXGIAdapter1 *gpu, LUID luid, bool memory, bool submit, bool host, bool standard, bool existing) {
     Session s;
     s.adapter.AdapterLuid = luid;
     TRY(D3DKMTOpenAdapterFromLuid(&s.adapter));
@@ -184,6 +208,62 @@ static int run(IDXGIAdapter1 *gpu, LUID luid, bool memory, bool submit) {
         words[1] = uint32_t(va + 4096);
         words[2] = uint32_t((va + 4096) >> 32);
         words[3] = marker;
+        if (host) {
+            // Keep the command stream in a normal allocation even if the
+            // submitted system pointer turns out not to alias GPU memory.
+            s.host = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!s.host) return 8;
+            s.host_info.pSystemMem = s.host;
+            D3DKMT_CREATEALLOCATION create{};
+            create.hDevice = s.device.hDevice;
+            create.NumAllocations = 1;
+            create.pAllocationInfo2 = &s.host_info;
+            D3DKMT_CREATESTANDARDALLOCATION heap{};
+            if (standard) {
+                create.Flags.StandardAllocation = 1;
+                heap.Type = D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP;
+                heap.ExistingHeapData.Size = size;
+                create.pStandardAllocation = &heap;
+            } else {
+                data[15] = 1u << 7; // cached
+                s.host_info.pPrivateDriverData = data;
+                s.host_info.PrivateDriverDataSize = sizeof(data);
+            }
+            // Test the explicit flag separately: the SDK marks it kernel-only.
+            create.Flags.ExistingSysMem = existing;
+            printf("pSystemMem=%p standard=%d existing=%d\n", s.host, standard, existing);
+            TRY(D3DKMTCreateAllocation2(&create));
+            s.host_map.hPagingQueue = s.paging.hPagingQueue;
+            s.host_map.hAllocation = s.host_info.hAllocation;
+            s.host_map.SizeInPages = size / 4096;
+            s.host_map.MinimumAddress = s.map.MinimumAddress;
+            s.host_map.MaximumAddress = s.map.MaximumAddress;
+            s.host_map.Protection.Write = 1;
+            TRY(D3DKMTMapGpuVirtualAddress(&s.host_map));
+            if (!s.wait(s.host_map.PagingFenceValue)) return 4;
+            resident.AllocationList = &s.host_info.hAllocation;
+            TRY(D3DKMTMakeResident(&resident));
+            if (!s.wait(resident.PagingFenceValue)) return 4;
+            static_cast<volatile uint32_t *>(s.host)[0] = 0x12346900;
+            const UINT64 ptr = s.host_map.VirtualAddress;
+            // CP_MEM_TO_MEM control and host read into normal GPU memory.
+            auto copy = [&](unsigned i, UINT64 dst, UINT64 src) {
+                words[i] = 0x70738005;
+                words[i+1] = 0;
+                words[i+2] = uint32_t(dst);
+                words[i+3] = uint32_t(dst >> 32);
+                words[i+4] = uint32_t(src);
+                words[i+5] = uint32_t(src >> 32);
+            };
+            words[2048] = 0x59486900;
+            copy(4, va + 12288, va + 8192);
+            copy(10, va + 16384, ptr);
+            // CP_MEM_WRITE directly into the final host page.
+            words[16] = 0x703d8003;
+            words[17] = uint32_t(ptr + size - 4);
+            words[18] = uint32_t((ptr + size - 4) >> 32);
+            words[19] = 0x98766900;
+        }
         alignas(8) uint32_t packet[56]{};
         packet[0] = 0xccaabbee;
         packet[2] = sizeof(packet);
@@ -196,14 +276,14 @@ static int run(IDXGIAdapter1 *gpu, LUID luid, bool memory, bool submit) {
         packet[28] = 0xcccc0001;
         packet[29] = 104;
         packet[38] = 1;
-        packet[49] = 4;
+        packet[49] = host ? 20 : 4;
         packet[50] = uint32_t(va);
         packet[51] = uint32_t(va >> 32);
         packet[54] = 0xfadcab00;
         packet[55] = 8;
         D3DKMT_SUBMITCOMMAND cmd{};
         cmd.Commands = va;
-        cmd.CommandLength = 16;
+        cmd.CommandLength = packet[49] * 4;
         cmd.BroadcastContextCount = 1;
         cmd.BroadcastContext[0] = s.context.hContext;
         cmd.pPrivateDriverData = packet;
@@ -224,13 +304,23 @@ static int run(IDXGIAdapter1 *gpu, LUID luid, bool memory, bool submit) {
         printf("GPU fence=%llu marker=%#x\n", *counter, words[1024]);
         if (*counter != 1 || words[1024] != marker) return 7;
         puts("GPU CP_MEM_WRITE PASS");
+        if (host) {
+            auto result = static_cast<volatile uint32_t *>(s.host)[size / 4 - 1];
+            printf("control=%#x host read=%#x host write=%#x\n", words[3072], words[4096], result);
+            if (words[3072] != 0x59486900 || words[4096] != 0x12346900 || result != 0x98766900)
+                return 9;
+            puts("GPU host read/write PASS");
+        }
     }
     return s.close() ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    bool submit = argc == 2 && !strcmp(argv[1], "--submit");
+    bool existing = argc == 3 && !strcmp(argv[2], "--existing");
+    bool standard = (argc == 2 || existing) && !strcmp(argv[1], "--host-standard");
+    bool host = standard || ((argc == 2 || existing) && !strcmp(argv[1], "--host"));
+    bool submit = host || (argc == 2 && !strcmp(argv[1], "--submit"));
     bool memory = submit || (argc == 2 && !strcmp(argv[1], "--memory"));
     if (!memory && argc != 1) return 2;
     ComPtr<IDXGIFactory1> factory;
@@ -244,7 +334,7 @@ int main(int argc, char **argv) {
         TRY(gpu->GetDesc1(&desc));
         printf("%ls vendor=%#x device=%#x\n", desc.Description, desc.VendorId, desc.DeviceId);
         if ((desc.VendorId == 0x5143 || desc.VendorId == 0x4d4f4351) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
-            return run(gpu.Get(), desc.AdapterLuid, memory, submit);
+            return run(gpu.Get(), desc.AdapterLuid, memory, submit, host, standard, existing);
     }
 }
 

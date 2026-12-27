@@ -58,8 +58,27 @@ The semaphore path supports unnamed `OPAQUE_WIN32` handles for timeline semaphor
 `scripts/wddm_external_semaphore_test.cpp` exercises export, import, queue
 signaling, timeouts, and re-export between two devices on the same adapter.
 
-WDDM enables `VK_KHR_external_memory_win32` imports by default. Set
-`TU_WDDM_EXTERNAL_MEMORY=0` to disable the extension. Turnip accepts unnamed
+WDDM enables `VK_KHR_external_memory_win32` by default. Set
+`TU_WDDM_EXTERNAL_MEMORY=0` to disable it. Unnamed `OPAQUE_WIN32` NT
+handles support buffer and dedicated 2D image export and import between
+Turnip devices on this adapter. Images support linear or optimal tiling,
+RGBA8 or BGRA8 UNORM/sRGB, one sample, one layer and one mip. Use identical
+resource parameters, allocation size and memory type index on both devices.
+The exporter supplies the size and index because Vulkan excludes opaque
+handles from `vkGetMemoryWin32HandlePropertiesKHR` (VUID 00666). Close the
+application handle after import. Re-export of imported memory is unsupported.
+
+`VK_EXT_external_memory_host` supports importing committed, read/write
+`HOST_ALLOCATION_EXT` pages for buffers. Use a 4096-byte aligned address
+and a size divisible by 4096. Intersect the buffer requirements with
+`vkGetMemoryHostPointerPropertiesEXT` to select cached coherent memory.
+Keep the pages allocated through `vkFreeMemory`. Set
+`TU_WDDM_EXTERNAL_MEMORY_HOST=0` to disable this extension independently.
+Run `wddm_probe --host-standard --existing` for the direct KMT check and
+`scripts/wddm_interop_test.cpp` for Vulkan host and two-device sharing tests.
+The test accepts `--no-host` or `--no-win32` to verify the corresponding opt-out.
+
+Turnip also accepts unnamed
 `D3D12_RESOURCE` handles for dedicated transfer buffers and dedicated
 2D images on the same adapter. Import with `VkImportMemoryWin32HandleInfoKHR`
 and `VkMemoryDedicatedAllocateInfo`, using a memory type returned by

@@ -376,6 +376,9 @@ get_device_extensions(const struct tu_physical_device *device,
       .EXT_extended_dynamic_state2 = true,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
+#ifdef TU_HAS_WDDM
+      .EXT_external_memory_host = device->wddm_host_memory_types != 0,
+#endif
       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
       .EXT_fragment_density_map = true,
       .EXT_fragment_density_map_offset = true,
@@ -1315,6 +1318,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
    props->viewportBoundsRange[1] = INT16_MAX;
    props->viewportSubPixelBits = 8;
    props->minMemoryMapAlignment = 4096; /* A page */
+#ifdef TU_HAS_WDDM
+   if (pdevice->wddm_host_memory_types)
+      props->minImportedHostPointerAlignment = 4096;
+#endif
    props->minTexelBufferOffsetAlignment = 64;
    props->minUniformBufferOffsetAlignment = 64;
    props->minStorageBufferOffsetAlignment = 4;
@@ -1881,6 +1888,10 @@ tu_physical_device_init(struct tu_physical_device *device,
       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
    if (device->has_cached_coherent_memory) {
+#ifdef TU_HAS_WDDM
+      if (debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY_HOST", true))
+         device->wddm_host_memory_types = 1u << device->memory.type_count;
+#endif
       device->memory.types[device->memory.type_count] =
          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -3830,7 +3841,7 @@ tu_allocate_memory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer
 #ifdef TU_HAS_WDDM
-       && !(mem->vk.import_handle_type & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+       && !mem->vk.import_handle_type && !mem->vk.export_handle_types
 #endif
        ) {
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
@@ -3869,6 +3880,17 @@ tu_allocate_memory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       result = tu_wddm_import_native_bo(device, &mem->vk.base, native_handle,
                                         tu_image_from_handle(dedicated->image),
                                         mem->size, &mem->bo);
+   } else if (mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+              mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT ||
+              mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
+              (mem->vk.export_handle_types & TU_WDDM_MEMORY_HANDLES)) {
+      result = tu_wddm_allocate_external(device, mem, pAllocateInfo);
+      if (result == VK_SUCCESS) {
+         mem->bo->unique_id = mem->bo->gem_handle;
+         vk_address_binding_report(&device->instance->vk, &mem->vk.base,
+                                   mem->bo->iova, mem->bo->size,
+                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+      }
    } else if (win32_info && win32_info->handleType) {
       const VkMemoryDedicatedAllocateInfo *dedicated =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
@@ -3878,7 +3900,7 @@ tu_allocate_memory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
           win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
           !win32_info->handle || win32_info->name ||
           (buffer && image) || (!buffer && !image) ||
-          (buffer && !buffer->wddm_external) ||
+          (buffer && buffer->wddm_external != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) ||
           (image && (image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
                      image->vk.tiling != VK_IMAGE_TILING_LINEAR)) ||
           mem->vk.export_handle_types || (flags_info && flags_info->flags) ||

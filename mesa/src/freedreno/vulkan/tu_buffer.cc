@@ -24,16 +24,31 @@ wddm_external_buffer_supported(const struct tu_physical_device *physical,
 {
    const VkBufferUsageFlags2 transfer = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
                                         VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
+   if (flags || !usage)
+      return false;
+   if (handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
+      return physical->wddm_host_memory_types != 0;
+   if (handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+      return physical->wddm_external_memory_types != 0;
    return physical->wddm_external_memory_types &&
           handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT &&
-          flags == 0 && usage && !(usage & ~transfer);
+          !(usage & ~transfer);
 }
 
 static void
 wddm_external_buffer_requirements(const struct tu_physical_device *physical,
+                                  VkExternalMemoryHandleTypeFlags type,
                                   VkMemoryRequirements2 *requirements)
 {
-   requirements->memoryRequirements.memoryTypeBits = physical->wddm_external_memory_types;
+   auto &req = requirements->memoryRequirements;
+   if (type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
+      req.memoryTypeBits = physical->wddm_host_memory_types;
+      req.size = align64(req.size, 4096);
+      return;
+   }
+   req.memoryTypeBits = physical->wddm_external_memory_types;
+   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+      return;
    auto dedicated = vk_find_struct(requirements->pNext, MEMORY_DEDICATED_REQUIREMENTS);
    if (dedicated)
       dedicated->requiresDedicatedAllocation = dedicated->prefersDedicatedAllocation = VK_TRUE;
@@ -48,7 +63,7 @@ tu_wddm_GetBufferMemoryRequirements2(VkDevice device,
    VK_FROM_HANDLE(tu_device, dev, device);
    VK_FROM_HANDLE(tu_buffer, buffer, info->buffer);
    if (buffer->wddm_external)
-      wddm_external_buffer_requirements(dev->physical_device, requirements);
+      wddm_external_buffer_requirements(dev->physical_device, buffer->wddm_external, requirements);
 }
 #endif
 
@@ -68,14 +83,16 @@ tu_CreateBuffer(VkDevice _device,
 
 #ifdef TU_HAS_WDDM
    const auto external = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
-   if (external && (external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)) {
-      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
+   if (external && (external->handleTypes & TU_WDDM_MEMORY_HANDLES)) {
+      const bool host = external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+      if (!(host ? device->vk.enabled_extensions.EXT_external_memory_host :
+                   device->vk.enabled_extensions.KHR_external_memory_win32) ||
           !wddm_external_buffer_supported(device->physical_device, external->handleTypes,
                                           pCreateInfo->flags, buffer->vk.usage)) {
          vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
       }
-      buffer->wddm_external = true;
+      buffer->wddm_external = external->handleTypes;
    }
 #endif
    if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
@@ -209,7 +226,7 @@ tu_GetDeviceBufferMemoryRequirements(
        wddm_external_buffer_supported(device->physical_device, external->handleTypes,
                                       pInfo->pCreateInfo->flags,
                                       usage2 ? usage2->usage : pInfo->pCreateInfo->usage))
-      wddm_external_buffer_requirements(device->physical_device, pMemoryRequirements);
+      wddm_external_buffer_requirements(device->physical_device, external->handleTypes, pMemoryRequirements);
 #endif
 }
 
@@ -224,6 +241,8 @@ tu_GetPhysicalDeviceExternalBufferProperties(
    VkExternalMemoryHandleTypeFlags compat_flags = 0;
    switch (pExternalBufferInfo->handleType) {
 #ifdef TU_HAS_WDDM
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT: {
       VK_FROM_HANDLE(tu_physical_device, physical, physicalDevice);
       const auto usage2 = vk_find_struct_const(pExternalBufferInfo->pNext,
@@ -231,9 +250,12 @@ tu_GetPhysicalDeviceExternalBufferProperties(
       if (wddm_external_buffer_supported(physical, pExternalBufferInfo->handleType,
                                          pExternalBufferInfo->flags,
                                          usage2 ? usage2->usage : pExternalBufferInfo->usage)) {
-         flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
-                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
-         compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+         compat_flags = pExternalBufferInfo->handleType;
+         flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+         if (compat_flags == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+            flags |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+         if (compat_flags == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+            flags |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
       }
       break;
    }
@@ -246,10 +268,12 @@ tu_GetPhysicalDeviceExternalBufferProperties(
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
       break;
+#ifndef TU_HAS_WDDM
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
       break;
+#endif
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
       vk_android_get_ahb_buffer_properties(
          physicalDevice, pExternalBufferInfo, pExternalBufferProperties);

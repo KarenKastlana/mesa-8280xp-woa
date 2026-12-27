@@ -526,12 +526,17 @@ format_list_ubwc_possible(struct tu_device *dev,
 #ifdef TU_HAS_WDDM
 bool
 tu_wddm_external_image_supported(const struct tu_physical_device *physical,
+                                 VkExternalMemoryHandleTypeFlags handle,
                                  VkFormat format, VkImageType type,
                                  VkImageTiling tiling, VkImageCreateFlags flags,
                                  VkImageUsageFlags usage)
 {
    if (!physical->wddm_external_memory_types || type != VK_IMAGE_TYPE_2D ||
-       tiling != VK_IMAGE_TILING_LINEAR || flags ||
+       (handle != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT &&
+        handle != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) ||
+       (tiling != VK_IMAGE_TILING_LINEAR &&
+        !(handle == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
+          tiling == VK_IMAGE_TILING_OPTIMAL)) || flags ||
        (usage & (VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
                  VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT)))
@@ -568,19 +573,20 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    }
 
 #ifdef TU_HAS_WDDM
-   const bool wddm_external = image->vk.external_handle_types &
+   const bool wddm_external = image->vk.external_handle_types ==
                               VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
    VkSubresourceLayout wddm_layout = {};
-   if (wddm_external) {
+   if (image->vk.external_handle_types & TU_WDDM_MEMORY_HANDLES) {
       if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
-          image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
-          !tu_wddm_external_image_supported(device->physical_device, image->vk.format,
+          !tu_wddm_external_image_supported(device->physical_device, image->vk.external_handle_types,
+                                            image->vk.format,
                                             image->vk.image_type, pCreateInfo->tiling,
                                             image->vk.create_flags, image->vk.usage) ||
           image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
           image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->vk.extent.depth != 1)
          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
+   }
+   if (wddm_external) {
       /* QCT 4.49 places 32-bit ROW_MAJOR texels at allocation offset zero
        * and aligns each row to 128 bytes.
        */
@@ -1280,7 +1286,7 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
    };
 
 #ifdef TU_HAS_WDDM
-   if (image->vk.external_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
+   if (image->vk.external_handle_types & TU_WDDM_MEMORY_HANDLES)
       pMemoryRequirements->memoryRequirements.memoryTypeBits =
          dev->physical_device->wddm_external_memory_types;
 #endif

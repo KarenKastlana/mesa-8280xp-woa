@@ -30,7 +30,7 @@ When updating Mesa or LLVM, review the generated table format, decorated names a
 
 Set `TU_A690_LRZ_FAST_CLEAR=0`, `TU_A690_LRZ_DIR_TRACKING=0` or `TU_A690_LRZ_FEEDBACK=0` to disable the corresponding feature. `TU_A690_LRZ_SYNC_MODE` defaults to `flush_wfi` and also accepts `rb_done` and `off`. The A690 pre-CCU and post-compute waits default to enabled and accept `TU_A690_CCU_WFI=0` and `TU_A690_COMPUTE_WFI=0`. Scoped draw synchronization is opt-in via `TU_A690_DRAW_SYNC=1`.
 
-On WDDM, use `TU_WDDM_EXTERNAL_MEMORY=0`, `TU_WDDM_EXTERNAL_SEMAPHORE=0` or `TU_WDDM_EXTERNAL_FENCE=0` to disable the corresponding interop extension. The experimental presentation path resolves optional DLL entry points at runtime.
+On WDDM, use `TU_WDDM_EXTERNAL_MEMORY=0`, `TU_WDDM_EXTERNAL_MEMORY_HOST=0`, `TU_WDDM_EXTERNAL_SEMAPHORE=0` or `TU_WDDM_EXTERNAL_FENCE=0` to disable the corresponding interop extension. The experimental presentation path resolves optional DLL entry points at runtime.
 
 - 3DMark Steel Nomad Light Vulkan · **1,039–1,041** at **7.70–7.72 FPS**, about **88%** of native **1,187**.
 - MuMu LuDaShi · **2,173,588 total / 1,587,978 GPU**.

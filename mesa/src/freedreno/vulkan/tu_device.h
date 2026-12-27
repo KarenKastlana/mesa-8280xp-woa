@@ -103,6 +103,7 @@ struct tu_physical_device
 #ifdef TU_HAS_WDDM
    uint32_t wddm_adapter;
    uint32_t wddm_external_memory_types;
+   uint32_t wddm_host_memory_types;
 #endif
 
    struct wsi_device wsi_device;

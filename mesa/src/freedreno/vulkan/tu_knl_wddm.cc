@@ -248,6 +248,8 @@ wddm_GetMemoryWin32HandlePropertiesKHR(VkDevice device,
    VK_FROM_HANDLE(tu_device, dev, device);
    ComPtr<ID3D12Resource> resource;
    D3D12_RESOURCE_DESC desc;
+   /* VUID-00666 excludes opaque handles. Their allocation parameters
+    * travel with the exporting application. */
    if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
        !wddm_d3d12_resource_desc(dev, handle, resource, &desc))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -256,10 +258,51 @@ wddm_GetMemoryWin32HandlePropertiesKHR(VkDevice device,
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
-wddm_GetMemoryWin32HandleKHR(VkDevice, const VkMemoryGetWin32HandleInfoKHR *, HANDLE *)
+wddm_GetMemoryWin32HandleKHR(VkDevice, const VkMemoryGetWin32HandleInfoKHR *info,
+                             HANDLE *handle)
 {
-   /* No external buffer or image capability advertises Win32 export. */
-   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   VK_FROM_HANDLE(tu_device_memory, mem, info->memory);
+   if (info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
+       !(mem->vk.export_handle_types & info->handleType) || !mem->bo->wddm_export_handle)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   HANDLE source = mem->bo->wddm_export_handle;
+   DWORD flags;
+   if (!GetHandleInformation(source, &flags) ||
+       !DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), handle,
+                        0, (flags & HANDLE_FLAG_INHERIT) != 0, DUPLICATE_SAME_ACCESS))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   return VK_SUCCESS;
+}
+
+static bool
+wddm_host_range(const void *ptr, uint64_t size)
+{
+   uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+   if (!start || !size || ((start | size) & 4095) || size > UINTPTR_MAX - start)
+      return false;
+   const uintptr_t end = start + size;
+   while (start < end) {
+      MEMORY_BASIC_INFORMATION region;
+      if (!VirtualQuery(reinterpret_cast<void *>(start), &region, sizeof(region)) ||
+          region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE)
+         return false;
+      start = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+   }
+   return true;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+wddm_GetMemoryHostPointerPropertiesEXT(VkDevice device,
+                                        VkExternalMemoryHandleTypeFlagBits type,
+                                        const void *ptr, VkMemoryHostPointerPropertiesEXT *props)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+       !wddm_host_range(ptr, 4096))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   props->memoryTypeBits = dev->physical_device->wddm_host_memory_types;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -483,8 +526,8 @@ wddm_sync_import_win32_handle(struct vk_device *device, struct vk_sync *sync,
 }
 
 static VkResult
-wddm_sync_share(const struct wddm_sync *sync, const SECURITY_ATTRIBUTES *security,
-                uint32_t access, HANDLE *handle)
+wddm_share(D3DKMT_HANDLE object, const SECURITY_ATTRIBUTES *security,
+           uint32_t access, HANDLE *handle)
 {
    OBJECT_ATTRIBUTES attributes = {};
    attributes.Length = sizeof(attributes);
@@ -493,7 +536,7 @@ wddm_sync_share(const struct wddm_sync *sync, const SECURITY_ATTRIBUTES *securit
       if (security->bInheritHandle)
          attributes.Attributes = 0x00000002L; /* OBJ_INHERIT */
    }
-   return D3DKMTShareObjects(1, &sync->handle, &attributes, access, handle) >= 0 ?
+   return D3DKMTShareObjects(1, &object, &attributes, access, handle) >= 0 ?
       VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
@@ -503,7 +546,7 @@ wddm_sync_export_win32_handle(struct vk_device *, struct vk_sync *sync,
 {
    auto s = (struct wddm_sync *)sync;
    if (!s->export_handle)
-      return wddm_sync_share(s, NULL, GENERIC_ALL, handle);
+      return wddm_share(s->handle, NULL, GENERIC_ALL, handle);
 
    DWORD flags;
    if (!GetHandleInformation(s->export_handle, &flags) ||
@@ -522,8 +565,8 @@ wddm_sync_set_win32_export_params(struct vk_device *, struct vk_sync *sync,
    if (name)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    auto s = (struct wddm_sync *)sync;
-   return wddm_sync_share(s, (const SECURITY_ATTRIBUTES *)security, access,
-                          &s->export_handle);
+   return wddm_share(s->handle, (const SECURITY_ATTRIBUTES *)security, access,
+                     &s->export_handle);
 }
 
 static const struct vk_sync_type wddm_timeline_type = [] {
@@ -712,9 +755,14 @@ wddm_device_init(struct tu_device *device)
       device->vk.dispatch_table.GetMemoryWin32HandlePropertiesKHR =
          wddm_GetMemoryWin32HandlePropertiesKHR;
       device->vk.dispatch_table.GetMemoryWin32HandleKHR = wddm_GetMemoryWin32HandleKHR;
+   }
+   if (device->vk.enabled_extensions.EXT_external_memory_host)
+      device->vk.dispatch_table.GetMemoryHostPointerPropertiesEXT =
+         wddm_GetMemoryHostPointerPropertiesEXT;
+   if (device->vk.enabled_extensions.EXT_external_memory_host ||
+       device->vk.enabled_extensions.KHR_external_memory_win32)
       device->vk.dispatch_table.GetBufferMemoryRequirements2 =
          tu_wddm_GetBufferMemoryRequirements2;
-   }
    D3DKMT_CREATEDEVICE create = {};
    create.hAdapter = device->physical_device->wddm_adapter;
    NTSTATUS status = D3DKMTCreateDevice(&create);
@@ -824,7 +872,7 @@ wddm_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
 static void
 wddm_bo_release(struct tu_device *dev, struct tu_bo *bo)
 {
-   if (bo->map)
+   if (bo->map && !bo->wddm_host_ptr)
       wddm_bo_unmap(dev, bo, false);
    if (bo->iova || bo->wddm_reserved_va) {
       D3DKMT_FREEGPUVIRTUALADDRESS release = {};
@@ -836,6 +884,7 @@ wddm_bo_release(struct tu_device *dev, struct tu_bo *bo)
    if (bo->gem_handle || bo->wddm_shared_resource) {
       D3DKMT_DESTROYALLOCATION2 destroy = {};
       destroy.hDevice = dev->wddm->handle;
+      destroy.Flags.SynchronousDestroy = bo->wddm_host_ptr;
       if (bo->wddm_shared_resource) {
          destroy.hResource = bo->wddm_shared_resource;
       } else {
@@ -880,15 +929,26 @@ wddm_pm_layout_matches(const tu_image *image, uint64_t size,
    return valid;
 }
 
+/* KMT preserves the runtime payload across process boundaries. Check the
+ * unrounded Vulkan size and type before mapping the page-rounded BO. */
+struct wddm_opaque_info {
+   uint32_t magic;
+   uint32_t type;
+   uint64_t size;
+};
+
 static VkResult
 wddm_open_shared_bo(struct tu_device *dev, struct vk_object_base *base,
                     HANDLE handle, uint64_t size, const struct tu_image *native,
-                    const char *name, struct tu_bo **out)
+                    const char *name, struct tu_bo **out,
+                    const wddm_opaque_info *opaque = nullptr)
 {
    D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {};
    query.hDevice = dev->wddm->handle;
    query.hNtHandle = handle;
    if (D3DKMTQueryResourceInfoFromNtHandle(&query) < 0 || query.NumAllocations != 1 ||
+       (opaque && (query.PrivateRuntimeDataSize != sizeof(*opaque) ||
+                   query.TotalPrivateDriverDataSize != 304)) ||
        (native && query.TotalPrivateDriverDataSize != 304))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    auto runtime = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[query.PrivateRuntimeDataSize]);
@@ -921,6 +981,14 @@ wddm_open_shared_bo(struct tu_device *dev, struct vk_object_base *base,
    bo->wddm_shared_resource = open.hResource;
    bo->gem_handle = allocation.hAllocation;
    bo->size = size;
+   if (opaque && (open.PrivateRuntimeDataSize != sizeof(*opaque) ||
+                  memcmp(runtime.get(), opaque, sizeof(*opaque)) ||
+                  allocation.PrivateDriverDataSize != 304 ||
+                  !allocation.pPrivateDriverData ||
+                  static_cast<const uint32_t *>(allocation.pPrivateDriverData)[4] != size)) {
+      wddm_bo_release(dev, bo);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
    if (native && !wddm_pm_layout_matches(native, size, allocation)) {
       wddm_bo_release(dev, bo);
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -936,9 +1004,10 @@ wddm_open_shared_bo(struct tu_device *dev, struct vk_object_base *base,
    status = D3DKMTMapGpuVirtualAddress(&map);
    if (status >= 0)
       status = wddm_finish_mapping(dev, bo, map);
-   if (status < 0 || (native && (!bo->iova || bo->iova % native->layout[0].base_align))) {
+   if (status < 0 || (opaque && (!bo->iova || bo->iova % 65536)) ||
+       (native && (!bo->iova || bo->iova % native->layout[0].base_align))) {
       wddm_bo_release(dev, bo);
-      if (native)
+      if (native || opaque)
          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "WDDM shared resource mapping/residency: 0x%lx", status);
@@ -1007,11 +1076,11 @@ tu_wddm_import_resource(struct tu_device *dev, struct vk_object_base *base,
 }
 
 static VkResult
-wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
+wddm_create_bo(struct tu_device *dev, struct vk_object_base *base,
              struct tu_bo **out, uint64_t size, uint64_t alignment,
              uint64_t requested_va, VkMemoryPropertyFlags properties,
              enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy,
-             const char *name)
+             const char *name, void *host, const wddm_opaque_info *opaque)
 {
    wddm_collect_retired(dev);
    if (lazy || size > UINT32_MAX - 65535)
@@ -1024,7 +1093,7 @@ wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
    auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
    if (!bo)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   bo->size = align64(size, 65536);
+   bo->size = host ? size : align64(size, 65536);
    alignas(8) uint32_t data[304 / 4] = {};
    data[0] = sizeof(data);
    data[4] = bo->size;
@@ -1049,8 +1118,34 @@ wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
    create.hDevice = dev->wddm->handle;
    create.NumAllocations = 1;
    create.pAllocationInfo2 = &info;
+   D3DKMT_CREATESTANDARDALLOCATION heap = {};
+   if (host) {
+      /* QCT private allocations silently ignore pSystemMem. Use the
+       * WDDM existing heap path, with no private allocation descriptor. */
+      info = {};
+      info.pSystemMem = host;
+      heap.Type = D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP;
+      heap.ExistingHeapData.Size = size;
+      create.Flags.StandardAllocation = 1;
+      create.Flags.ExistingSysMem = 1;
+      create.pStandardAllocation = &heap;
+   } else if (opaque) {
+      create.Flags.CreateResource = 1;
+      create.Flags.CreateShared = 1;
+      create.Flags.NtSecuritySharing = 1;
+      create.pPrivateRuntimeData = opaque;
+      create.PrivateRuntimeDataSize = sizeof(*opaque);
+   }
    NTSTATUS status = D3DKMTCreateAllocation2(&create);
+   if (status < 0 && host) {
+      free(bo);
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "WDDM existing heap: 0x%lx", status);
+   }
    bo->gem_handle = info.hAllocation;
+   bo->wddm_shared_resource = create.hResource;
+   bo->wddm_host_ptr = host != nullptr;
+   bo->map = host;
    bool address_failed = false;
    if (status >= 0) {
       D3DDDI_MAPGPUVIRTUALADDRESS map = {};
@@ -1070,7 +1165,7 @@ wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
          reserve.BaseAddress = requested_va;
          reserve.MinimumAddress = align64(map.MinimumAddress, 65536);
          reserve.MaximumAddress = (map.MaximumAddress + 1) & ~65535ULL;
-         reserve.Size = requested_va ? bo->size : bo->size + va_alignment - 65536;
+         reserve.Size = requested_va ? bo->size : align64(bo->size, 65536) + va_alignment - 65536;
          status = D3DKMTReserveGpuVirtualAddress(&reserve);
          if (status >= 0) {
             bo->wddm_reserved_va = reserve.VirtualAddress;
@@ -1106,6 +1201,89 @@ wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
 }
 
 static VkResult
+wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
+             struct tu_bo **out, uint64_t size, uint64_t alignment,
+             uint64_t requested_va, VkMemoryPropertyFlags properties,
+             enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy,
+             const char *name)
+{
+   return wddm_create_bo(dev, base, out, size, alignment, requested_va, properties,
+                         flags, lazy, name, nullptr, nullptr);
+}
+
+VkResult
+tu_wddm_allocate_external(struct tu_device *dev, struct tu_device_memory *mem,
+                          const VkMemoryAllocateInfo *info)
+{
+   const auto type = mem->vk.import_handle_type;
+   const auto exports = mem->vk.export_handle_types;
+   const auto index = info->memoryTypeIndex;
+   const auto size = info->allocationSize;
+   const bool host = type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   const auto opaque = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+   const auto *physical = dev->physical_device;
+   const uint32_t mask = host ? physical->wddm_host_memory_types :
+                                physical->wddm_external_memory_types;
+   if (!size || size > UINT32_MAX - 65535 || index >= VK_MAX_MEMORY_TYPES ||
+       !(mask & (1u << index)) || (type && exports) ||
+       (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   const auto *dedicated = vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   const auto *image = dedicated ? tu_image_from_handle(dedicated->image) : nullptr;
+   const auto *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : nullptr;
+   if ((image && (host || buffer || image->vk.external_handle_types != opaque ||
+                  image->total_size > size)) ||
+       (buffer && (buffer->wddm_external != (host ? type : opaque) || buffer->vk.size > size)))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   if (host) {
+      if (!dev->vk.enabled_extensions.EXT_external_memory_host ||
+          !wddm_host_range(mem->vk.host_ptr, size))
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      return wddm_create_bo(dev, &mem->vk.base, &mem->bo, size, 0, 0,
+                            physical->memory.types[index], TU_BO_ALLOC_NO_FLAGS,
+                            nullptr, "Host allocation", mem->vk.host_ptr, nullptr);
+   }
+
+   if (!dev->vk.enabled_extensions.KHR_external_memory_win32 ||
+       (type != opaque && exports != opaque))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   const wddm_opaque_info metadata = {0x31575554, index, size}; /* TUW1 */
+   if (type == opaque) {
+      const auto *import = vk_find_struct_const(info->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
+      if (!import || !import->handle || import->name)
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      return wddm_open_shared_bo(dev, &mem->vk.base, import->handle,
+                                 align64(size, 65536), nullptr, "Opaque import",
+                                 &mem->bo, &metadata);
+   }
+
+   const auto *params = vk_find_struct_const(info->pNext, EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
+   if (params && params->name)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   VkResult result = wddm_create_bo(dev, &mem->vk.base, &mem->bo, size, 0, 0,
+                                    physical->memory.types[index], TU_BO_ALLOC_SHAREABLE,
+                                    nullptr, "Opaque export", nullptr, &metadata);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Consume optional security attributes now, while they are valid. */
+   result = wddm_share(mem->bo->wddm_shared_resource,
+                       params ? params->pAttributes : nullptr,
+                       params ? params->dwAccess : GENERIC_ALL,
+                       &mem->bo->wddm_export_handle);
+   if (result != VK_SUCCESS) {
+      tu_debug_bos_del(dev, mem->bo);
+      tu_dump_bo_del(dev, mem->bo);
+      wddm_bo_release(dev, mem->bo);
+      mem->bo = nullptr;
+   }
+   return result;
+}
+
+static VkResult
 wddm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *address)
 {
    if (address || bo->wddm_shared_resource)
@@ -1127,6 +1305,16 @@ wddm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
       return;
    tu_debug_bos_del(dev, bo);
    tu_dump_bo_del(dev, bo);
+   /* vkFreeMemory ends the borrow of the application's pages. Vulkan
+    * requires the application to finish all uses before freeing them. */
+   if (bo->wddm_host_ptr) {
+      wddm_bo_release(dev, bo);
+      return;
+   }
+   if (bo->wddm_export_handle) {
+      CloseHandle(bo->wddm_export_handle);
+      bo->wddm_export_handle = nullptr;
+   }
    AcquireSRWLockExclusive(&dev->wddm->retire_lock);
    wddm_retired_bo entry = {bo, {}};
    for (const auto &completion : dev->wddm->completions)

@@ -68,6 +68,8 @@ struct tu_bo {
    uint64_t wddm_reserved_va;
    uint64_t wddm_reserved_size;
    uint32_t wddm_shared_resource;
+   HANDLE wddm_export_handle;
+   bool wddm_host_ptr;
 #endif
 
    bool implicit_sync : 1;
@@ -281,6 +283,9 @@ void tu_sparse_vma_finish(struct tu_device *device,
 
 VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
 #ifdef TU_HAS_WDDM
+#define TU_WDDM_MEMORY_HANDLES (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT | \
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT | \
+                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
 VkResult tu_knl_wddm_load(struct tu_instance *instance);
 void tu_knl_wddm_physical_finish(struct tu_physical_device *device);
 VkResult tu_wddm_import_native_image(VkDevice device, VkImage image, void *handle,
@@ -290,6 +295,8 @@ VkResult tu_wddm_import_native_image(VkDevice device, VkImage image, void *handl
 VkResult tu_wddm_import_native_bo(struct tu_device *dev, struct vk_object_base *base,
                                   HANDLE handle, const struct tu_image *image,
                                   uint64_t size, struct tu_bo **out);
+VkResult tu_wddm_allocate_external(struct tu_device *dev, struct tu_device_memory *mem,
+                                    const VkMemoryAllocateInfo *info);
 VkResult tu_wddm_import_resource(struct tu_device *dev, struct vk_object_base *base,
                                  HANDLE handle, const struct tu_buffer *buffer,
                                  const struct tu_image *image, struct tu_bo **out);

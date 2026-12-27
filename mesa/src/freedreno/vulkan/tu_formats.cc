@@ -758,13 +758,16 @@ tu_get_external_image_format_properties(
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
    switch (handleType) {
 #ifdef TU_HAS_WDDM
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT:
-      if (!tu_wddm_external_image_supported(physical_device, pImageFormatInfo->format,
+      if (!tu_wddm_external_image_supported(physical_device, handleType, pImageFormatInfo->format,
                                             pImageFormatInfo->type, pImageFormatInfo->tiling,
                                             pImageFormatInfo->flags, pImageFormatInfo->usage))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
               VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+      if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+         flags |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
       compat_flags = handleType;
       break;
 #endif
@@ -785,10 +788,12 @@ tu_get_external_image_format_properties(
                           handleType, pImageFormatInfo->type);
       }
       break;
+#ifndef TU_HAS_WDDM
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
       break;
+#endif
    default:
       return vk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
                        "VkExternalMemoryTypeFlagBits(0x%x) unsupported",
@@ -914,7 +919,8 @@ tu_GetPhysicalDeviceImageFormatProperties2(
             goto fail;
 
 #ifdef TU_HAS_WDDM
-         if (external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) {
+         if (external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
+             external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
             VkImageFormatProperties *props = &base_props->imageFormatProperties;
             props->maxMipLevels = 1;
             props->maxArrayLayers = 1;

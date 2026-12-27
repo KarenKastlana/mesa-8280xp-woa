@@ -792,7 +792,7 @@ diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
 diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.cc
 --- a/src/freedreno/vulkan/tu_buffer.cc
 +++ b/src/freedreno/vulkan/tu_buffer.cc
-@@ -10,11 +10,48 @@
+@@ -10,11 +10,63 @@
  #include "tu_buffer.h"
  
  #include "vk_android.h"
@@ -810,16 +810,31 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
 +{
 +   const VkBufferUsageFlags2 transfer = VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
 +                                        VK_BUFFER_USAGE_2_TRANSFER_DST_BIT;
++   if (flags || !usage)
++      return false;
++   if (handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return physical->wddm_host_memory_types != 0;
++   if (handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
++      return physical->wddm_external_memory_types != 0;
 +   return physical->wddm_external_memory_types &&
 +          handles == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT &&
-+          flags == 0 && usage && !(usage & ~transfer);
++          !(usage & ~transfer);
 +}
 +
 +static void
 +wddm_external_buffer_requirements(const struct tu_physical_device *physical,
++                                  VkExternalMemoryHandleTypeFlags type,
 +                                  VkMemoryRequirements2 *requirements)
 +{
-+   requirements->memoryRequirements.memoryTypeBits = physical->wddm_external_memory_types;
++   auto &req = requirements->memoryRequirements;
++   if (type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      req.memoryTypeBits = physical->wddm_host_memory_types;
++      req.size = align64(req.size, 4096);
++      return;
++   }
++   req.memoryTypeBits = physical->wddm_external_memory_types;
++   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
++      return;
 +   auto dedicated = vk_find_struct(requirements->pNext, MEMORY_DEDICATED_REQUIREMENTS);
 +   if (dedicated)
 +      dedicated->requiresDedicatedAllocation = dedicated->prefersDedicatedAllocation = VK_TRUE;
@@ -834,33 +849,35 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
 +   VK_FROM_HANDLE(tu_device, dev, device);
 +   VK_FROM_HANDLE(tu_buffer, buffer, info->buffer);
 +   if (buffer->wddm_external)
-+      wddm_external_buffer_requirements(dev->physical_device, requirements);
++      wddm_external_buffer_requirements(dev->physical_device, buffer->wddm_external, requirements);
 +}
 +#endif
 +
  VKAPI_ATTR VkResult VKAPI_CALL
  tu_CreateBuffer(VkDevice _device,
                  const VkBufferCreateInfo *pCreateInfo,
-@@ -29,6 +66,18 @@ tu_CreateBuffer(VkDevice _device,
+@@ -29,6 +81,20 @@ tu_CreateBuffer(VkDevice _device,
     if (buffer == NULL)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
  
 +#ifdef TU_HAS_WDDM
 +   const auto external = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
-+   if (external && (external->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)) {
-+      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
++   if (external && (external->handleTypes & TU_WDDM_MEMORY_HANDLES)) {
++      const bool host = external->handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      if (!(host ? device->vk.enabled_extensions.EXT_external_memory_host :
++                   device->vk.enabled_extensions.KHR_external_memory_win32) ||
 +          !wddm_external_buffer_supported(device->physical_device, external->handleTypes,
 +                                          pCreateInfo->flags, buffer->vk.usage)) {
 +         vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 +         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +      }
-+      buffer->wddm_external = true;
++      buffer->wddm_external = external->handleTypes;
 +   }
 +#endif
     if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
        struct tu_instance *instance = device->physical_device->instance;
        BITMASK_ENUM(tu_sparse_vma_flags) flags = 0;
-@@ -151,6 +200,17 @@ tu_GetDeviceBufferMemoryRequirements(
+@@ -151,6 +217,17 @@ tu_GetDeviceBufferMemoryRequirements(
           break;
        }
     }
@@ -873,16 +890,18 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
 +       wddm_external_buffer_supported(device->physical_device, external->handleTypes,
 +                                      pInfo->pCreateInfo->flags,
 +                                      usage2 ? usage2->usage : pInfo->pCreateInfo->usage))
-+      wddm_external_buffer_requirements(device->physical_device, pMemoryRequirements);
++      wddm_external_buffer_requirements(device->physical_device, external->handleTypes, pMemoryRequirements);
 +#endif
  }
  
  VKAPI_ATTR void VKAPI_CALL
-@@ -163,6 +223,21 @@ tu_GetPhysicalDeviceExternalBufferProperties(
+@@ -163,6 +240,26 @@ tu_GetPhysicalDeviceExternalBufferProperties(
     VkExternalMemoryHandleTypeFlags export_flags = 0;
     VkExternalMemoryHandleTypeFlags compat_flags = 0;
     switch (pExternalBufferInfo->handleType) {
 +#ifdef TU_HAS_WDDM
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
 +   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT: {
 +      VK_FROM_HANDLE(tu_physical_device, physical, physicalDevice);
 +      const auto usage2 = vk_find_struct_const(pExternalBufferInfo->pNext,
@@ -890,9 +909,12 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
 +      if (wddm_external_buffer_supported(physical, pExternalBufferInfo->handleType,
 +                                         pExternalBufferInfo->flags,
 +                                         usage2 ? usage2->usage : pExternalBufferInfo->usage)) {
-+         flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
-+                 VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
-+         compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
++         compat_flags = pExternalBufferInfo->handleType;
++         flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++         if (compat_flags == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
++            flags |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++         if (compat_flags == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
++            flags |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
 +      }
 +      break;
 +   }
@@ -900,7 +922,20 @@ diff --git a/src/freedreno/vulkan/tu_buffer.cc b/src/freedreno/vulkan/tu_buffer.
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
        flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
-@@ -224,9 +299,11 @@ tu_BindBufferMemory2(VkDevice device,
+@@ -171,10 +268,12 @@ tu_GetPhysicalDeviceExternalBufferProperties(
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+       break;
++#ifndef TU_HAS_WDDM
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+       break;
++#endif
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
+       vk_android_get_ahb_buffer_properties(
+          physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
+@@ -224,9 +323,11 @@ tu_BindBufferMemory2(VkDevice device,
  
        TU_RMV(buffer_bind, dev, buffer);
  
@@ -923,7 +958,7 @@ diff --git a/src/freedreno/vulkan/tu_buffer.h b/src/freedreno/vulkan/tu_buffer.h
  {
     struct vk_buffer vk;
 +#ifdef TU_HAS_WDDM
-+   bool wddm_external;
++   VkExternalMemoryHandleTypeFlags wddm_external;
 +#endif
  
     union {
@@ -2000,7 +2035,17 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        .KHR_present_id = true,
        .KHR_present_id2 = true,
        .KHR_present_wait = true,
-@@ -648,7 +682,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+@@ -342,6 +376,9 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++#ifdef TU_HAS_WDDM
++      .EXT_external_memory_host = device->wddm_host_memory_types != 0,
++#endif
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -648,7 +685,7 @@ tu_get_features(struct tu_physical_device *pdevice,
     /* VK_KHR_pipeline_executable_properties */
     features->pipelineExecutableInfo = true;
  
@@ -2009,7 +2054,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     /* VK_KHR_present_id */
     features->presentId = true;
  
-@@ -897,11 +931,13 @@ tu_get_features(struct tu_physical_device *pdevice,
+@@ -897,11 +934,13 @@ tu_get_features(struct tu_physical_device *pdevice,
     /* VK_KHR_swapchain_maintenance1 */
     features->swapchainMaintenance1 = true;
  
@@ -2023,7 +2068,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  #endif
  
     /* VK_EXT_texel_buffer_alignment */
-@@ -971,9 +1007,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
+@@ -971,9 +1010,15 @@ tu_get_physical_device_properties_1_1(struct tu_physical_device *pdevice,
  {
     memcpy(p->deviceUUID, pdevice->device_uuid, VK_UUID_SIZE);
     memcpy(p->driverUUID, pdevice->driver_uuid, VK_UUID_SIZE);
@@ -2042,7 +2087,18 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     p->subgroupSize = tu_subgroup_size(pdevice);
     p->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
-@@ -1312,8 +1354,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
+@@ -1273,6 +1318,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
+    props->viewportBoundsRange[1] = INT16_MAX;
+    props->viewportSubPixelBits = 8;
+    props->minMemoryMapAlignment = 4096; /* A page */
++#ifdef TU_HAS_WDDM
++   if (pdevice->wddm_host_memory_types)
++      props->minImportedHostPointerAlignment = 4096;
++#endif
+    props->minTexelBufferOffsetAlignment = 64;
+    props->minUniformBufferOffsetAlignment = 64;
+    props->minStorageBufferOffsetAlignment = 4;
+@@ -1312,8 +1361,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
        pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
     props->strictLines = !pdevice->info->props.is_a702;
     props->standardSampleLocations = true;
@@ -2053,7 +2109,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     props->nonCoherentAtomSize = 64;
  
     props->apiVersion =
-@@ -1704,6 +1746,7 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1704,6 +1753,7 @@ tu_physical_device_init(struct tu_physical_device *device,
                          struct tu_instance *instance)
  {
     VkResult result = VK_SUCCESS;
@@ -2061,7 +2117,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     const char *fd_name = fd_dev_name(&device->dev_id);
     if (!fd_name) {
-@@ -1744,6 +1787,54 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1744,6 +1794,54 @@ tu_physical_device_init(struct tu_physical_device *device,
     case 7:
     case 8: {
        device->dev_info = info;
@@ -2116,7 +2172,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->info = &device->dev_info;
  
        device->usable_gmem_size_gmem =
-@@ -1773,7 +1864,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1773,7 +1871,10 @@ tu_physical_device_init(struct tu_physical_device *device,
        goto fail_free_name;
     }
  
@@ -2128,7 +2184,18 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  
     device->level1_dcache_size = util_cache_granularity();
     device->has_cached_non_coherent_memory =
-@@ -1813,7 +1907,14 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -1787,6 +1888,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    if (device->has_cached_coherent_memory) {
++#ifdef TU_HAS_WDDM
++      if (debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY_HOST", true))
++         device->wddm_host_memory_types = 1u << device->memory.type_count;
++#endif
+       device->memory.types[device->memory.type_count] =
+          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+@@ -1813,7 +1918,14 @@ tu_physical_device_init(struct tu_physical_device *device,
      * types are HOST_VISIBLE. However, certain apps may unconditionally
      * expect us having non-HOST_VISIBLE memory.
      */
@@ -2144,7 +2211,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->memory.types[device->memory.type_count] =
           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
        device->memory.type_count++;
-@@ -1923,8 +2024,12 @@ tu_physical_device_finish(struct tu_physical_device *device)
+@@ -1923,8 +2035,12 @@ tu_physical_device_finish(struct tu_physical_device *device)
  #ifdef TU_USE_WSI_PLATFORM
     tu_wsi_finish(device);
  #endif
@@ -2158,7 +2225,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (device->master_fd != -1)
        close(device->master_fd);
  
-@@ -3049,7 +3154,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3049,7 +3165,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
      * is set, we pre-allocate a large VSC space so that performance testing can
      * get real data for GMEM without having to loop frames too many times.
      */
@@ -2167,7 +2234,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
        device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
     } else {
-@@ -3074,12 +3179,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3074,12 +3190,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
     }
  
     tu_bo_suballocator_init(&device->event_suballoc, device,
@@ -2182,7 +2249,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_INTERNAL_RESOURCE |
                                            TU_BO_ALLOC_ALLOW_DUMP),
        "vis_stream_suballoc");
-@@ -3221,6 +3326,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3221,6 +3337,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
@@ -2190,7 +2257,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3228,6 +3334,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3228,6 +3345,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -2198,7 +2265,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3700,11 +3807,10 @@ tu_memory_emit_report(struct tu_device *device,
+@@ -3700,11 +3818,10 @@ tu_memory_emit_report(struct tu_device *device,
        reinterpret_cast<uintptr_t>(mem), 0 /* heap_index */);
  }
  
@@ -2214,20 +2281,20 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  {
     VK_FROM_HANDLE(tu_device, device, _device);
     struct tu_device_memory *mem;
-@@ -3722,7 +3828,11 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3722,7 +3839,11 @@ tu_AllocateMemory(VkDevice _device,
     if (mem == NULL)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
  
 -   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer) {
 +   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer
 +#ifdef TU_HAS_WDDM
-+       && !(mem->vk.import_handle_type & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
++       && !mem->vk.import_handle_type && !mem->vk.export_handle_types
 +#endif
 +       ) {
        vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
        /* Apparently, this is allowed */
        *pMem = VK_NULL_HANDLE;
-@@ -3750,6 +3860,40 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3750,6 +3871,51 @@ tu_AllocateMemory(VkDevice _device,
                             BUFFER_DEVICE_ADDRESS_ALIGNMENT_ALLOCATE_INFO_VALVE);
     uint64_t alignment = align_info ? align_info->alignment : 0;
  
@@ -2240,6 +2307,17 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 +      result = tu_wddm_import_native_bo(device, &mem->vk.base, native_handle,
 +                                        tu_image_from_handle(dedicated->image),
 +                                        mem->size, &mem->bo);
++   } else if (mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++              mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT ||
++              mem->vk.import_handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
++              (mem->vk.export_handle_types & TU_WDDM_MEMORY_HANDLES)) {
++      result = tu_wddm_allocate_external(device, mem, pAllocateInfo);
++      if (result == VK_SUCCESS) {
++         mem->bo->unique_id = mem->bo->gem_handle;
++         vk_address_binding_report(&device->instance->vk, &mem->vk.base,
++                                   mem->bo->iova, mem->bo->size,
++                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
++      }
 +   } else if (win32_info && win32_info->handleType) {
 +      const VkMemoryDedicatedAllocateInfo *dedicated =
 +         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
@@ -2249,7 +2327,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 +          win32_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
 +          !win32_info->handle || win32_info->name ||
 +          (buffer && image) || (!buffer && !image) ||
-+          (buffer && !buffer->wddm_external) ||
++          (buffer && buffer->wddm_external != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) ||
 +          (image && (image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
 +                     image->vk.tiling != VK_IMAGE_TILING_LINEAR)) ||
 +          mem->vk.export_handle_types || (flags_info && flags_info->flags) ||
@@ -2268,7 +2346,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     if (fd_info && fd_info->handleType) {
        assert(fd_info->handleType ==
                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
-@@ -3815,8 +3959,8 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3815,8 +3981,8 @@ tu_AllocateMemory(VkDevice _device,
     }
  
     if (result == VK_SUCCESS && !mem->lazy) {
@@ -2278,7 +2356,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
     }
  
     if (result != VK_SUCCESS) {
-@@ -3875,6 +4019,41 @@ tu_AllocateMemory(VkDevice _device,
+@@ -3875,6 +4041,41 @@ tu_AllocateMemory(VkDevice _device,
     return VK_SUCCESS;
  }
  
@@ -2320,7 +2398,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
  VkResult
  tu_allocate_lazy_memory(struct tu_device *dev,
                          struct tu_device_memory *mem)
-@@ -3989,14 +4168,16 @@ sync_cache(VkDevice _device,
+@@ -3989,14 +4190,16 @@ sync_cache(VkDevice _device,
  {
     VK_FROM_HANDLE(tu_device, device, _device);
  
@@ -2343,7 +2421,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
        tu_bo_sync_cache(device, mem->bo, ranges[i].offset, ranges[i].size, op);
     }
  
-@@ -4288,7 +4469,7 @@ tu_CreateFramebuffer(VkDevice _device,
+@@ -4288,7 +4491,7 @@ tu_CreateFramebuffer(VkDevice _device,
                 struct fdl_lrz_fdm_extra_size extra_size =
                    TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
                       device->physical_device->info, image_info->width,
@@ -2352,7 +2430,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
                       image_info->layerCount);
                 framebuffer->max_tile_w_constraint = extra_size.extra_width;
                 framebuffer->max_tile_h_constraint = extra_size.extra_height;
-@@ -4715,10 +4896,10 @@ tu_SetDebugUtilsObjectNameEXT(
+@@ -4715,10 +4918,10 @@ tu_SetDebugUtilsObjectNameEXT(
     VkDevice device,
     const VkDebugUtilsObjectNameInfoEXT *pNameInfo)
  {
@@ -2367,7 +2445,7 @@ diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.
 diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
 --- a/src/freedreno/vulkan/tu_device.h
 +++ b/src/freedreno/vulkan/tu_device.h
-@@ -98,6 +98,12 @@ struct tu_physical_device
+@@ -98,6 +98,13 @@ struct tu_physical_device
     uint8_t driver_uuid[VK_UUID_SIZE];
     uint8_t device_uuid[VK_UUID_SIZE];
     uint8_t cache_uuid[VK_UUID_SIZE];
@@ -2376,11 +2454,12 @@ diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
 +#ifdef TU_HAS_WDDM
 +   uint32_t wddm_adapter;
 +   uint32_t wddm_external_memory_types;
++   uint32_t wddm_host_memory_types;
 +#endif
  
     struct wsi_device wsi_device;
  
-@@ -193,7 +199,7 @@ struct tu_physical_device
+@@ -193,7 +200,7 @@ struct tu_physical_device
  
     struct vk_sync_type syncobj_type;
     struct vk_sync_timeline_type timeline_type;
@@ -2389,7 +2468,7 @@ diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
  
     uint32_t device_count;
  };
-@@ -319,6 +325,9 @@ struct tu_device
+@@ -319,6 +326,9 @@ struct tu_device
     struct tu_physical_device *physical_device;
     uint32_t device_idx;
     int fd;
@@ -2439,31 +2518,48 @@ diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_format
         !(info->usage & (VK_IMAGE_USAGE_STORAGE_BIT |
                          VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
                          VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))) {
-@@ -756,6 +757,17 @@ tu_get_external_image_format_properties(
+@@ -756,6 +757,20 @@ tu_get_external_image_format_properties(
     assert(handleType !=
            VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
     switch (handleType) {
 +#ifdef TU_HAS_WDDM
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
 +   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT:
-+      if (!tu_wddm_external_image_supported(physical_device, pImageFormatInfo->format,
++      if (!tu_wddm_external_image_supported(physical_device, handleType, pImageFormatInfo->format,
 +                                            pImageFormatInfo->type, pImageFormatInfo->tiling,
 +                                            pImageFormatInfo->flags, pImageFormatInfo->usage))
 +         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 +      flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT |
 +              VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
++      if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
++         flags |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
 +      compat_flags = handleType;
 +      break;
 +#endif
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
     case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
        switch (pImageFormatInfo->type) {
-@@ -900,6 +912,15 @@ tu_GetPhysicalDeviceImageFormatProperties2(
+@@ -773,10 +788,12 @@ tu_get_external_image_format_properties(
+                           handleType, pImageFormatInfo->type);
+       }
+       break;
++#ifndef TU_HAS_WDDM
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+       break;
++#endif
+    default:
+       return vk_errorf(physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                        "VkExternalMemoryTypeFlagBits(0x%x) unsupported",
+@@ -900,6 +917,16 @@ tu_GetPhysicalDeviceImageFormatProperties2(
              external_props);
           if (result != VK_SUCCESS)
              goto fail;
 +
 +#ifdef TU_HAS_WDDM
-+         if (external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT) {
++         if (external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
++             external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) {
 +            VkImageFormatProperties *props = &base_props->imageFormatProperties;
 +            props->maxMipLevels = 1;
 +            props->maxArrayLayers = 1;
@@ -2503,19 +2599,24 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
        return false;
     }
  
-@@ -520,6 +523,32 @@ format_list_ubwc_possible(struct tu_device *dev,
+@@ -520,6 +523,37 @@ format_list_ubwc_possible(struct tu_device *dev,
     return true;
  }
  
 +#ifdef TU_HAS_WDDM
 +bool
 +tu_wddm_external_image_supported(const struct tu_physical_device *physical,
++                                 VkExternalMemoryHandleTypeFlags handle,
 +                                 VkFormat format, VkImageType type,
 +                                 VkImageTiling tiling, VkImageCreateFlags flags,
 +                                 VkImageUsageFlags usage)
 +{
 +   if (!physical->wddm_external_memory_types || type != VK_IMAGE_TYPE_2D ||
-+       tiling != VK_IMAGE_TILING_LINEAR || flags ||
++       (handle != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT &&
++        handle != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) ||
++       (tiling != VK_IMAGE_TILING_LINEAR &&
++        !(handle == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT &&
++          tiling == VK_IMAGE_TILING_OPTIMAL)) || flags ||
 +       (usage & (VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
 +                 VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
 +                 VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT)))
@@ -2536,24 +2637,25 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
  template <chip CHIP>
  VkResult
  tu_image_init(struct tu_device *device, struct tu_image *image,
-@@ -538,6 +567,28 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -538,6 +572,29 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        break;
     }
  
 +#ifdef TU_HAS_WDDM
-+   const bool wddm_external = image->vk.external_handle_types &
++   const bool wddm_external = image->vk.external_handle_types ==
 +                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
 +   VkSubresourceLayout wddm_layout = {};
-+   if (wddm_external) {
++   if (image->vk.external_handle_types & TU_WDDM_MEMORY_HANDLES) {
 +      if (!device->vk.enabled_extensions.KHR_external_memory_win32 ||
-+          image->vk.external_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
-+          !tu_wddm_external_image_supported(device->physical_device, image->vk.format,
++          !tu_wddm_external_image_supported(device->physical_device, image->vk.external_handle_types,
++                                            image->vk.format,
 +                                            image->vk.image_type, pCreateInfo->tiling,
 +                                            image->vk.create_flags, image->vk.usage) ||
 +          image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
 +          image->vk.samples != VK_SAMPLE_COUNT_1_BIT || image->vk.extent.depth != 1)
 +         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+
++   }
++   if (wddm_external) {
 +      /* QCT 4.49 places 32-bit ROW_MAJOR texels at allocation offset zero
 +       * and aligns each row to 128 bytes.
 +       */
@@ -2565,7 +2667,7 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
     bool ubwc_enabled = true;
     bool force_linear_tile = false;
     bool is_mutable = false;
-@@ -609,7 +660,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -609,7 +666,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
           vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
        if (!tu6_mutable_format_list_ubwc_compatible(device->physical_device->info,
                                                     fmt_list)) {
@@ -2579,7 +2681,7 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
  
           /* NV12 uses a special compression scheme for the Y channel which
            * doesn't support reinterpretation. We have to fall back to linear
-@@ -804,6 +860,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+@@ -804,6 +866,10 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        if (!fdl6_layout_image(layout, &device->physical_device->dev_info,
                               &params, plane_layouts ? &plane_layout : NULL)) {
           assert(plane_layouts); /* can only fail with explicit layout */
@@ -2590,12 +2692,12 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
           return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
        }
  
-@@ -1219,6 +1279,12 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
+@@ -1219,6 +1285,12 @@ tu_get_image_memory_requirements(struct tu_device *dev, struct tu_image *image,
        .memoryTypeBits = (1 << type_count) - 1,
     };
  
 +#ifdef TU_HAS_WDDM
-+   if (image->vk.external_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT)
++   if (image->vk.external_handle_types & TU_WDDM_MEMORY_HANDLES)
 +      pMemoryRequirements->memoryRequirements.memoryTypeBits =
 +         dev->physical_device->wddm_external_memory_types;
 +#endif
@@ -2606,12 +2708,13 @@ diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
 diff --git a/src/freedreno/vulkan/tu_image.h b/src/freedreno/vulkan/tu_image.h
 --- a/src/freedreno/vulkan/tu_image.h
 +++ b/src/freedreno/vulkan/tu_image.h
-@@ -15,6 +15,13 @@
+@@ -15,6 +15,14 @@
  #include "fdl/freedreno_lrz_layout.h"
  #include "tu_knl.h"
  
 +#ifdef TU_HAS_WDDM
 +bool tu_wddm_external_image_supported(const struct tu_physical_device *physical,
++                                      VkExternalMemoryHandleTypeFlags handle,
 +                                      VkFormat format, VkImageType type,
 +                                      VkImageTiling tiling, VkImageCreateFlags flags,
 +                                      VkImageUsageFlags usage);
@@ -2685,7 +2788,7 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -58,6 +58,17 @@ struct tu_bo {
+@@ -58,6 +58,19 @@ struct tu_bo {
      */
     int shared_fd;
  #endif
@@ -2699,15 +2802,20 @@ diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 +   uint64_t wddm_reserved_va;
 +   uint64_t wddm_reserved_size;
 +   uint32_t wddm_shared_resource;
++   HANDLE wddm_export_handle;
++   bool wddm_host_ptr;
 +#endif
  
     bool implicit_sync : 1;
     bool never_unmap : 1;
-@@ -269,6 +280,25 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -269,6 +282,30 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
 +#ifdef TU_HAS_WDDM
++#define TU_WDDM_MEMORY_HANDLES (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT | \
++                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT | \
++                                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
 +VkResult tu_knl_wddm_load(struct tu_instance *instance);
 +void tu_knl_wddm_physical_finish(struct tu_physical_device *device);
 +VkResult tu_wddm_import_native_image(VkDevice device, VkImage image, void *handle,
@@ -2717,6 +2825,8 @@ diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 +VkResult tu_wddm_import_native_bo(struct tu_device *dev, struct vk_object_base *base,
 +                                  HANDLE handle, const struct tu_image *image,
 +                                  uint64_t size, struct tu_bo **out);
++VkResult tu_wddm_allocate_external(struct tu_device *dev, struct tu_device_memory *mem,
++                                    const VkMemoryAllocateInfo *info);
 +VkResult tu_wddm_import_resource(struct tu_device *dev, struct vk_object_base *base,
 +                                 HANDLE handle, const struct tu_buffer *buffer,
 +                                 const struct tu_image *image, struct tu_bo **out);
@@ -4516,7 +4626,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_wddm.cc b/src/freedreno/vulkan/tu_knl_w
 new file mode 100644
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_wddm.cc
-@@ -0,0 +1,1772 @@
+@@ -0,0 +1,1960 @@
 +/* Experimental SC8280XP backend. Adapted from strongtz/mesa
 + * 16f87fbcc8e1aced8b2778e4df639762974f9e34, src/freedreno/vulkan/tu_knl_wddm.cc.
 + * Keep the existing Win32 presentation path. QCT 4.49 only.
@@ -4767,6 +4877,8 @@ new file mode 100644
 +   VK_FROM_HANDLE(tu_device, dev, device);
 +   ComPtr<ID3D12Resource> resource;
 +   D3D12_RESOURCE_DESC desc;
++   /* VUID-00666 excludes opaque handles. Their allocation parameters
++    * travel with the exporting application. */
 +   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT ||
 +       !wddm_d3d12_resource_desc(dev, handle, resource, &desc))
 +      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -4775,10 +4887,51 @@ new file mode 100644
 +}
 +
 +static VKAPI_ATTR VkResult VKAPI_CALL
-+wddm_GetMemoryWin32HandleKHR(VkDevice, const VkMemoryGetWin32HandleInfoKHR *, HANDLE *)
++wddm_GetMemoryWin32HandleKHR(VkDevice, const VkMemoryGetWin32HandleInfoKHR *info,
++                             HANDLE *handle)
 +{
-+   /* No external buffer or image capability advertises Win32 export. */
-+   return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   VK_FROM_HANDLE(tu_device_memory, mem, info->memory);
++   if (info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT ||
++       !(mem->vk.export_handle_types & info->handleType) || !mem->bo->wddm_export_handle)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   HANDLE source = mem->bo->wddm_export_handle;
++   DWORD flags;
++   if (!GetHandleInformation(source, &flags) ||
++       !DuplicateHandle(GetCurrentProcess(), source, GetCurrentProcess(), handle,
++                        0, (flags & HANDLE_FLAG_INHERIT) != 0, DUPLICATE_SAME_ACCESS))
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   return VK_SUCCESS;
++}
++
++static bool
++wddm_host_range(const void *ptr, uint64_t size)
++{
++   uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
++   if (!start || !size || ((start | size) & 4095) || size > UINTPTR_MAX - start)
++      return false;
++   const uintptr_t end = start + size;
++   while (start < end) {
++      MEMORY_BASIC_INFORMATION region;
++      if (!VirtualQuery(reinterpret_cast<void *>(start), &region, sizeof(region)) ||
++          region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE)
++         return false;
++      start = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
++   }
++   return true;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++wddm_GetMemoryHostPointerPropertiesEXT(VkDevice device,
++                                        VkExternalMemoryHandleTypeFlagBits type,
++                                        const void *ptr, VkMemoryHostPointerPropertiesEXT *props)
++{
++   VK_FROM_HANDLE(tu_device, dev, device);
++   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !wddm_host_range(ptr, 4096))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   props->memoryTypeBits = dev->physical_device->wddm_host_memory_types;
++   return VK_SUCCESS;
 +}
 +
 +static VkResult
@@ -5002,8 +5155,8 @@ new file mode 100644
 +}
 +
 +static VkResult
-+wddm_sync_share(const struct wddm_sync *sync, const SECURITY_ATTRIBUTES *security,
-+                uint32_t access, HANDLE *handle)
++wddm_share(D3DKMT_HANDLE object, const SECURITY_ATTRIBUTES *security,
++           uint32_t access, HANDLE *handle)
 +{
 +   OBJECT_ATTRIBUTES attributes = {};
 +   attributes.Length = sizeof(attributes);
@@ -5012,7 +5165,7 @@ new file mode 100644
 +      if (security->bInheritHandle)
 +         attributes.Attributes = 0x00000002L; /* OBJ_INHERIT */
 +   }
-+   return D3DKMTShareObjects(1, &sync->handle, &attributes, access, handle) >= 0 ?
++   return D3DKMTShareObjects(1, &object, &attributes, access, handle) >= 0 ?
 +      VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +}
 +
@@ -5022,7 +5175,7 @@ new file mode 100644
 +{
 +   auto s = (struct wddm_sync *)sync;
 +   if (!s->export_handle)
-+      return wddm_sync_share(s, NULL, GENERIC_ALL, handle);
++      return wddm_share(s->handle, NULL, GENERIC_ALL, handle);
 +
 +   DWORD flags;
 +   if (!GetHandleInformation(s->export_handle, &flags) ||
@@ -5041,8 +5194,8 @@ new file mode 100644
 +   if (name)
 +      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +   auto s = (struct wddm_sync *)sync;
-+   return wddm_sync_share(s, (const SECURITY_ATTRIBUTES *)security, access,
-+                          &s->export_handle);
++   return wddm_share(s->handle, (const SECURITY_ATTRIBUTES *)security, access,
++                     &s->export_handle);
 +}
 +
 +static const struct vk_sync_type wddm_timeline_type = [] {
@@ -5231,9 +5384,14 @@ new file mode 100644
 +      device->vk.dispatch_table.GetMemoryWin32HandlePropertiesKHR =
 +         wddm_GetMemoryWin32HandlePropertiesKHR;
 +      device->vk.dispatch_table.GetMemoryWin32HandleKHR = wddm_GetMemoryWin32HandleKHR;
++   }
++   if (device->vk.enabled_extensions.EXT_external_memory_host)
++      device->vk.dispatch_table.GetMemoryHostPointerPropertiesEXT =
++         wddm_GetMemoryHostPointerPropertiesEXT;
++   if (device->vk.enabled_extensions.EXT_external_memory_host ||
++       device->vk.enabled_extensions.KHR_external_memory_win32)
 +      device->vk.dispatch_table.GetBufferMemoryRequirements2 =
 +         tu_wddm_GetBufferMemoryRequirements2;
-+   }
 +   D3DKMT_CREATEDEVICE create = {};
 +   create.hAdapter = device->physical_device->wddm_adapter;
 +   NTSTATUS status = D3DKMTCreateDevice(&create);
@@ -5343,7 +5501,7 @@ new file mode 100644
 +static void
 +wddm_bo_release(struct tu_device *dev, struct tu_bo *bo)
 +{
-+   if (bo->map)
++   if (bo->map && !bo->wddm_host_ptr)
 +      wddm_bo_unmap(dev, bo, false);
 +   if (bo->iova || bo->wddm_reserved_va) {
 +      D3DKMT_FREEGPUVIRTUALADDRESS release = {};
@@ -5355,6 +5513,7 @@ new file mode 100644
 +   if (bo->gem_handle || bo->wddm_shared_resource) {
 +      D3DKMT_DESTROYALLOCATION2 destroy = {};
 +      destroy.hDevice = dev->wddm->handle;
++      destroy.Flags.SynchronousDestroy = bo->wddm_host_ptr;
 +      if (bo->wddm_shared_resource) {
 +         destroy.hResource = bo->wddm_shared_resource;
 +      } else {
@@ -5399,15 +5558,26 @@ new file mode 100644
 +   return valid;
 +}
 +
++/* KMT preserves the runtime payload across process boundaries. Check the
++ * unrounded Vulkan size and type before mapping the page-rounded BO. */
++struct wddm_opaque_info {
++   uint32_t magic;
++   uint32_t type;
++   uint64_t size;
++};
++
 +static VkResult
 +wddm_open_shared_bo(struct tu_device *dev, struct vk_object_base *base,
 +                    HANDLE handle, uint64_t size, const struct tu_image *native,
-+                    const char *name, struct tu_bo **out)
++                    const char *name, struct tu_bo **out,
++                    const wddm_opaque_info *opaque = nullptr)
 +{
 +   D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query = {};
 +   query.hDevice = dev->wddm->handle;
 +   query.hNtHandle = handle;
 +   if (D3DKMTQueryResourceInfoFromNtHandle(&query) < 0 || query.NumAllocations != 1 ||
++       (opaque && (query.PrivateRuntimeDataSize != sizeof(*opaque) ||
++                   query.TotalPrivateDriverDataSize != 304)) ||
 +       (native && query.TotalPrivateDriverDataSize != 304))
 +      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +   auto runtime = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[query.PrivateRuntimeDataSize]);
@@ -5440,6 +5610,14 @@ new file mode 100644
 +   bo->wddm_shared_resource = open.hResource;
 +   bo->gem_handle = allocation.hAllocation;
 +   bo->size = size;
++   if (opaque && (open.PrivateRuntimeDataSize != sizeof(*opaque) ||
++                  memcmp(runtime.get(), opaque, sizeof(*opaque)) ||
++                  allocation.PrivateDriverDataSize != 304 ||
++                  !allocation.pPrivateDriverData ||
++                  static_cast<const uint32_t *>(allocation.pPrivateDriverData)[4] != size)) {
++      wddm_bo_release(dev, bo);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
 +   if (native && !wddm_pm_layout_matches(native, size, allocation)) {
 +      wddm_bo_release(dev, bo);
 +      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -5455,9 +5633,10 @@ new file mode 100644
 +   status = D3DKMTMapGpuVirtualAddress(&map);
 +   if (status >= 0)
 +      status = wddm_finish_mapping(dev, bo, map);
-+   if (status < 0 || (native && (!bo->iova || bo->iova % native->layout[0].base_align))) {
++   if (status < 0 || (opaque && (!bo->iova || bo->iova % 65536)) ||
++       (native && (!bo->iova || bo->iova % native->layout[0].base_align))) {
 +      wddm_bo_release(dev, bo);
-+      if (native)
++      if (native || opaque)
 +         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
 +                       "WDDM shared resource mapping/residency: 0x%lx", status);
@@ -5526,11 +5705,11 @@ new file mode 100644
 +}
 +
 +static VkResult
-+wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
++wddm_create_bo(struct tu_device *dev, struct vk_object_base *base,
 +             struct tu_bo **out, uint64_t size, uint64_t alignment,
 +             uint64_t requested_va, VkMemoryPropertyFlags properties,
 +             enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy,
-+             const char *name)
++             const char *name, void *host, const wddm_opaque_info *opaque)
 +{
 +   wddm_collect_retired(dev);
 +   if (lazy || size > UINT32_MAX - 65535)
@@ -5543,7 +5722,7 @@ new file mode 100644
 +   auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
 +   if (!bo)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
-+   bo->size = align64(size, 65536);
++   bo->size = host ? size : align64(size, 65536);
 +   alignas(8) uint32_t data[304 / 4] = {};
 +   data[0] = sizeof(data);
 +   data[4] = bo->size;
@@ -5568,8 +5747,34 @@ new file mode 100644
 +   create.hDevice = dev->wddm->handle;
 +   create.NumAllocations = 1;
 +   create.pAllocationInfo2 = &info;
++   D3DKMT_CREATESTANDARDALLOCATION heap = {};
++   if (host) {
++      /* QCT private allocations silently ignore pSystemMem. Use the
++       * WDDM existing heap path, with no private allocation descriptor. */
++      info = {};
++      info.pSystemMem = host;
++      heap.Type = D3DKMT_STANDARDALLOCATIONTYPE_EXISTINGHEAP;
++      heap.ExistingHeapData.Size = size;
++      create.Flags.StandardAllocation = 1;
++      create.Flags.ExistingSysMem = 1;
++      create.pStandardAllocation = &heap;
++   } else if (opaque) {
++      create.Flags.CreateResource = 1;
++      create.Flags.CreateShared = 1;
++      create.Flags.NtSecuritySharing = 1;
++      create.pPrivateRuntimeData = opaque;
++      create.PrivateRuntimeDataSize = sizeof(*opaque);
++   }
 +   NTSTATUS status = D3DKMTCreateAllocation2(&create);
++   if (status < 0 && host) {
++      free(bo);
++      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                       "WDDM existing heap: 0x%lx", status);
++   }
 +   bo->gem_handle = info.hAllocation;
++   bo->wddm_shared_resource = create.hResource;
++   bo->wddm_host_ptr = host != nullptr;
++   bo->map = host;
 +   bool address_failed = false;
 +   if (status >= 0) {
 +      D3DDDI_MAPGPUVIRTUALADDRESS map = {};
@@ -5589,7 +5794,7 @@ new file mode 100644
 +         reserve.BaseAddress = requested_va;
 +         reserve.MinimumAddress = align64(map.MinimumAddress, 65536);
 +         reserve.MaximumAddress = (map.MaximumAddress + 1) & ~65535ULL;
-+         reserve.Size = requested_va ? bo->size : bo->size + va_alignment - 65536;
++         reserve.Size = requested_va ? bo->size : align64(bo->size, 65536) + va_alignment - 65536;
 +         status = D3DKMTReserveGpuVirtualAddress(&reserve);
 +         if (status >= 0) {
 +            bo->wddm_reserved_va = reserve.VirtualAddress;
@@ -5625,6 +5830,89 @@ new file mode 100644
 +}
 +
 +static VkResult
++wddm_bo_init(struct tu_device *dev, struct vk_object_base *base,
++             struct tu_bo **out, uint64_t size, uint64_t alignment,
++             uint64_t requested_va, VkMemoryPropertyFlags properties,
++             enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy,
++             const char *name)
++{
++   return wddm_create_bo(dev, base, out, size, alignment, requested_va, properties,
++                         flags, lazy, name, nullptr, nullptr);
++}
++
++VkResult
++tu_wddm_allocate_external(struct tu_device *dev, struct tu_device_memory *mem,
++                          const VkMemoryAllocateInfo *info)
++{
++   const auto type = mem->vk.import_handle_type;
++   const auto exports = mem->vk.export_handle_types;
++   const auto index = info->memoryTypeIndex;
++   const auto size = info->allocationSize;
++   const bool host = type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   const auto opaque = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++   const auto *physical = dev->physical_device;
++   const uint32_t mask = host ? physical->wddm_host_memory_types :
++                                physical->wddm_external_memory_types;
++   if (!size || size > UINT32_MAX - 65535 || index >= VK_MAX_MEMORY_TYPES ||
++       !(mask & (1u << index)) || (type && exports) ||
++       (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   const auto *dedicated = vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
++   const auto *image = dedicated ? tu_image_from_handle(dedicated->image) : nullptr;
++   const auto *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : nullptr;
++   if ((image && (host || buffer || image->vk.external_handle_types != opaque ||
++                  image->total_size > size)) ||
++       (buffer && (buffer->wddm_external != (host ? type : opaque) || buffer->vk.size > size)))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   if (host) {
++      if (!dev->vk.enabled_extensions.EXT_external_memory_host ||
++          !wddm_host_range(mem->vk.host_ptr, size))
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return wddm_create_bo(dev, &mem->vk.base, &mem->bo, size, 0, 0,
++                            physical->memory.types[index], TU_BO_ALLOC_NO_FLAGS,
++                            nullptr, "Host allocation", mem->vk.host_ptr, nullptr);
++   }
++
++   if (!dev->vk.enabled_extensions.KHR_external_memory_win32 ||
++       (type != opaque && exports != opaque))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   const wddm_opaque_info metadata = {0x31575554, index, size}; /* TUW1 */
++   if (type == opaque) {
++      const auto *import = vk_find_struct_const(info->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++      if (!import || !import->handle || import->name)
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      return wddm_open_shared_bo(dev, &mem->vk.base, import->handle,
++                                 align64(size, 65536), nullptr, "Opaque import",
++                                 &mem->bo, &metadata);
++   }
++
++   const auto *params = vk_find_struct_const(info->pNext, EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++   if (params && params->name)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   VkResult result = wddm_create_bo(dev, &mem->vk.base, &mem->bo, size, 0, 0,
++                                    physical->memory.types[index], TU_BO_ALLOC_SHAREABLE,
++                                    nullptr, "Opaque export", nullptr, &metadata);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* Consume optional security attributes now, while they are valid. */
++   result = wddm_share(mem->bo->wddm_shared_resource,
++                       params ? params->pAttributes : nullptr,
++                       params ? params->dwAccess : GENERIC_ALL,
++                       &mem->bo->wddm_export_handle);
++   if (result != VK_SUCCESS) {
++      tu_debug_bos_del(dev, mem->bo);
++      tu_dump_bo_del(dev, mem->bo);
++      wddm_bo_release(dev, mem->bo);
++      mem->bo = nullptr;
++   }
++   return result;
++}
++
++static VkResult
 +wddm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *address)
 +{
 +   if (address || bo->wddm_shared_resource)
@@ -5646,6 +5934,16 @@ new file mode 100644
 +      return;
 +   tu_debug_bos_del(dev, bo);
 +   tu_dump_bo_del(dev, bo);
++   /* vkFreeMemory ends the borrow of the application's pages. Vulkan
++    * requires the application to finish all uses before freeing them. */
++   if (bo->wddm_host_ptr) {
++      wddm_bo_release(dev, bo);
++      return;
++   }
++   if (bo->wddm_export_handle) {
++      CloseHandle(bo->wddm_export_handle);
++      bo->wddm_export_handle = nullptr;
++   }
 +   AcquireSRWLockExclusive(&dev->wddm->retire_lock);
 +   wddm_retired_bo entry = {bo, {}};
 +   for (const auto &completion : dev->wddm->completions)
