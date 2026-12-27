@@ -1477,7 +1477,10 @@ wsi_CreateSwapchainKHR(VkDevice _device,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   if (swapchain->present_wait_enabled) {
+   /* Win32's async path already waits the per-image submission fence
+    * before publishing the native present. It needs no GPU timeline.
+    */
+   if (swapchain->present_wait_enabled && !swapchain->async_present) {
       assert(wsi_device->has_present_wait);
       const VkSemaphoreTypeCreateInfo type_info = {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -2662,7 +2665,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       if (present_id > 0) {
          image_signal_infos[i].present_id = present_id;
 
-         if (swapchain->present_wait_enabled) {
+         if (swapchain->present_id_timeline != VK_NULL_HANDLE) {
             const VkSemaphoreSubmitInfo sem_info = {
                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                .semaphore = swapchain->present_id_timeline,

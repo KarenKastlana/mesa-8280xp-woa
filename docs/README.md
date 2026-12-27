@@ -8,6 +8,7 @@
 | Find out which driver an app uses | [Vulkan troubleshooting](TROUBLESHOOTING.md) |
 | Check a download or interpret a benchmark | [Validation record](EVIDENCE_INDEX.md) |
 | Build the driver or package a release | [Build guide](BUILD.md) |
+| Test WDDM present IDs and waits | [Win32 presentation](PRESENT_WAIT.md) |
 | Understand the GSL backend and ARM64EC fix | [Porting notes](PORTING.md) |
 
 The release ZIP contains runtime files. The Git repository contains changes to upstream Mesa, scripts and build configurations. To run an application, download the [GSL release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261227) (or the [experimental WDDM pre-release ZIP](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261227)). To compile, obtain the matching Mesa source tarball as well.
