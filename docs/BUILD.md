@@ -49,18 +49,17 @@ The command above defaults to GSL. For a separate experimental build, use
 the same arguments with `-Backend wddm` and a different `-BuildRoot`.
 Both builds output the same filenames. Keep the WDDM manifest and DLL in
 their own directory. Select that manifest for one test process only.
-See [WDDM bring-up](PORTING.md#experimental-wddm-backend) for hardware limits.
+See [WDDM bring-up](https://github.com/KarenKastlana/mesa-8280xp-woa/blob/wddm/docs/PORTING.md#experimental-wddm-backend) for hardware limits.
 
-Set `TU_WDDM_EXTERNAL_SEMAPHORE=1` in the test process to opt in to the
-experimental `VK_KHR_external_semaphore_win32` path. It implements unnamed
-`OPAQUE_WIN32` handles for timeline semaphores. Binary semaphores and
-`D3D12_FENCE` handles report no external capabilities. Named handles are
-outside the current implementation. The switch has no effect on GSL.
+WDDM enables `VK_KHR_external_semaphore_win32` and
+`VK_KHR_external_fence_win32` by default. Set `TU_WDDM_EXTERNAL_SEMAPHORE=0`
+or `TU_WDDM_EXTERNAL_FENCE=0` to disable the corresponding extension.
+The semaphore path supports unnamed `OPAQUE_WIN32` handles for timeline semaphores.
 `scripts/wddm_external_semaphore_test.cpp` exercises export, import, queue
 signaling, timeouts, and re-export between two devices on the same adapter.
 
-Set `TU_WDDM_EXTERNAL_MEMORY=1` in the test process to enable experimental
-`VK_KHR_external_memory_win32` imports. Turnip accepts unnamed
+WDDM enables `VK_KHR_external_memory_win32` imports by default. Set
+`TU_WDDM_EXTERNAL_MEMORY=0` to disable the extension. Turnip accepts unnamed
 `D3D12_RESOURCE` handles for dedicated transfer buffers and dedicated
 2D images on the same adapter. Import with `VkImportMemoryWin32HandleInfoKHR`
 and `VkMemoryDedicatedAllocateInfo`, using a memory type returned by
