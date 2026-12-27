@@ -259,17 +259,21 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_dynamic_rendering_local_read = true,
       .KHR_external_fence = true,
       .KHR_external_fence_fd = enable_external_fd,
+#ifdef TU_HAS_WDDM
+      .KHR_external_fence_win32 =
+         debug_get_bool_option("TU_WDDM_EXTERNAL_FENCE", true),
+#endif
       .KHR_external_memory = true,
 #ifdef TU_HAS_WDDM
       .KHR_external_memory_win32 =
-         debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false),
+         debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", true),
 #endif
       .KHR_external_memory_fd = enable_external_fd,
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = enable_external_fd,
 #ifdef TU_HAS_WDDM
       .KHR_external_semaphore_win32 =
-         debug_get_bool_option("TU_WDDM_EXTERNAL_SEMAPHORE", false),
+         debug_get_bool_option("TU_WDDM_EXTERNAL_SEMAPHORE", true),
 #endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shading_rate = device->info->props.has_attachment_shading_rate,
@@ -1784,6 +1788,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 8: {
       device->dev_info = info;
       if (device->dev_id.gpu_id == 690) {
+         device->dev_info.props.enable_lrz_fast_clear =
+            debug_get_bool_option("TU_A690_LRZ_FAST_CLEAR", device->dev_info.props.enable_lrz_fast_clear);
+         device->dev_info.props.has_lrz_dir_tracking =
+            debug_get_bool_option("TU_A690_LRZ_DIR_TRACKING", device->dev_info.props.has_lrz_dir_tracking);
+         device->dev_info.props.has_lrz_feedback =
+            debug_get_bool_option("TU_A690_LRZ_FEEDBACK", device->dev_info.props.has_lrz_feedback);
          if (debug_get_bool_option("TU_A690_NATIVE_REGS", false)) {
             for (size_t i = 0; i < ARRAY_SIZE(device->dev_info.magic_raw); i++) {
                if (!device->dev_info.magic_raw[i].reg)
@@ -1898,7 +1908,7 @@ tu_physical_device_init(struct tu_physical_device *device,
     * expect us having non-HOST_VISIBLE memory.
     */
 #ifdef TU_HAS_WDDM
-   external_memory = debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", false);
+   external_memory = debug_get_bool_option("TU_WDDM_EXTERNAL_MEMORY", true);
 #endif
    if (instance->drirc.misc.expose_device_local_only_memory_type || external_memory) {
 #ifdef TU_HAS_WDDM
@@ -3797,11 +3807,10 @@ tu_memory_emit_report(struct tu_device *device,
       reinterpret_cast<uintptr_t>(mem), 0 /* heap_index */);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-tu_AllocateMemory(VkDevice _device,
-                  const VkMemoryAllocateInfo *pAllocateInfo,
-                  const VkAllocationCallbacks *pAllocator,
-                  VkDeviceMemory *pMem)
+static VkResult
+tu_allocate_memory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem,
+                   void *native_handle)
 {
    VK_FROM_HANDLE(tu_device, device, _device);
    struct tu_device_memory *mem;
@@ -3854,7 +3863,13 @@ tu_AllocateMemory(VkDevice _device,
 #ifdef TU_HAS_WDDM
    const VkImportMemoryWin32HandleInfoKHR *win32_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
-   if (win32_info && win32_info->handleType) {
+   if (native_handle) {
+      const auto *dedicated = vk_find_struct_const(pAllocateInfo->pNext,
+                                                  MEMORY_DEDICATED_ALLOCATE_INFO);
+      result = tu_wddm_import_native_bo(device, &mem->vk.base, native_handle,
+                                        tu_image_from_handle(dedicated->image),
+                                        mem->size, &mem->bo);
+   } else if (win32_info && win32_info->handleType) {
       const VkMemoryDedicatedAllocateInfo *dedicated =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
       const struct tu_buffer *buffer = dedicated ? tu_buffer_from_handle(dedicated->buffer) : NULL;
@@ -4003,6 +4018,41 @@ tu_AllocateMemory(VkDevice _device,
 
    return VK_SUCCESS;
 }
+
+VKAPI_ATTR VkResult VKAPI_CALL
+tu_AllocateMemory(VkDevice _device,
+                  const VkMemoryAllocateInfo *pAllocateInfo,
+                  const VkAllocationCallbacks *pAllocator,
+                  VkDeviceMemory *pMem)
+{
+   return tu_allocate_memory(_device, pAllocateInfo, pAllocator, pMem, NULL);
+}
+
+#ifdef TU_HAS_WDDM
+VkResult
+tu_wddm_import_native_image(VkDevice device, VkImage image, void *handle,
+                            const void *luid, uint64_t size,
+                            const VkAllocationCallbacks *alloc,
+                            VkDeviceMemory *out)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (!handle || !dev->physical_device->has_device_luid ||
+       memcmp(luid, dev->physical_device->device_luid, VK_LUID_SIZE))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   const VkMemoryDedicatedAllocateInfo dedicated = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      .image = image,
+   };
+   const VkMemoryAllocateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &dedicated,
+      .allocationSize = size,
+      .memoryTypeIndex = 0,
+   };
+   return tu_allocate_memory(device, &info, alloc, out, handle);
+}
+#endif
 
 VkResult
 tu_allocate_lazy_memory(struct tu_device *dev,
@@ -4419,7 +4469,7 @@ tu_CreateFramebuffer(VkDevice _device,
                struct fdl_lrz_fdm_extra_size extra_size =
                   TU_CALLX(device, fdl6_lrz_get_max_fdm_extra_size)(
                      device->physical_device->info, image_info->width,
-                     image_info->height, pass->attachments[0].samples,
+                     image_info->height, pass->attachments[i].samples,
                      image_info->layerCount);
                framebuffer->max_tile_w_constraint = extra_size.extra_width;
                framebuffer->max_tile_h_constraint = extra_size.extra_height;

@@ -42,6 +42,10 @@
 #include <dxguids/dxguids.h>
 
 #include <dcomp.h>
+#include <d3d11_1.h>
+#include <Presentation.h>
+#include <wrl/client.h>
+#include <new>
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"      // warning: cast to pointer from integer of different size
@@ -84,6 +88,7 @@ enum wsi_win32_image_state {
    WSI_IMAGE_IDLE,
    WSI_IMAGE_DRAWING,
    WSI_IMAGE_QUEUED,
+   WSI_IMAGE_PRESENTED,
 };
 
 struct wsi_win32_image {
@@ -114,6 +119,7 @@ struct wsi_win32_surface {
    IDCompositionTarget *target;
    IDCompositionVisual *visual;
    struct wsi_win32_swapchain *current_swapchain;
+   volatile LONG pm_failed;
 };
 
 struct wsi_win32_swapchain {
@@ -131,6 +137,7 @@ struct wsi_win32_swapchain {
    uint32_t                   created_client_h;
    HWND wnd;
    HDC chain_dc;
+   struct wsi_win32_pm *pm;
    struct {
       IDXGISwapChain1        *swapchain;
       bool                    allow_tearing;
@@ -228,10 +235,19 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
        * expose more than two image per swapchain.
        */
       caps->surfaceCapabilities.minImageCount = caps->surfaceCapabilities.maxImageCount = 2;
+      /* DXGI CreateSwapChainForComposition does not support
+       * DXGI_ALPHA_MODE_STRAIGHT.
+       */
+      caps->surfaceCapabilities.supportedCompositeAlpha =
+         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
+         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
    } else {
       caps->surfaceCapabilities.minImageCount = 1;
       /* Software callbacke, there is no real maximum */
       caps->surfaceCapabilities.maxImageCount = 0;
+      /* GDI StretchBlt is opaque-only. */
+      caps->surfaceCapabilities.supportedCompositeAlpha =
+         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    }
 
    caps->surfaceCapabilities.currentExtent = {
@@ -247,11 +263,6 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
    caps->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.maxImageArrayLayers = 1;
-
-   caps->surfaceCapabilities.supportedCompositeAlpha =
-      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
-      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
-      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
 
    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
 
@@ -592,7 +603,7 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
 }
 
 static bool
-wsi_win32_can_use_d3d11_dxgi(void)
+wsi_win32_can_use_d3d11_dxgi(bool native = false)
 {
    const char *env_gdi = getenv("TU_WSI_GDI");
    if (env_gdi && env_gdi[0] == '1')
@@ -601,8 +612,8 @@ wsi_win32_can_use_d3d11_dxgi(void)
    /* If dxgi.dll or d3d11.dll is already loaded from outside Windows System32
     * (for example, DXVK or vkd3d-proton in the application directory), do not
     * initialize D3D11/DXGI or we would recurse back into Vulkan. */
-   const char *mods[] = { "dxgi.dll", "d3d11.dll" };
-   for (unsigned i = 0; i < ARRAY_SIZE(mods); i++) {
+   const char *mods[] = { "dxgi.dll", "d3d11.dll", "d3d12.dll", "dcomp.dll" };
+   for (unsigned i = 0; i < (native ? ARRAY_SIZE(mods) : 2); i++) {
       HMODULE h = GetModuleHandleA(mods[i]);
       if (!h)
          continue;
@@ -705,6 +716,8 @@ wsi_win32_ensure_d3d11_locked(struct wsi_win32 *wsi)
    wsi->d3d11.available = true;
    return true;
 }
+
+#include "wsi_win32_pm.h"
 
 static DXGI_FORMAT
 wsi_win32_vk_to_dxgi_format(VkFormat fmt)
@@ -842,6 +855,8 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    mtx_lock(&chain->acquire_mutex);
    if (chain->status == VK_SUCCESS)
       chain->status = VK_ERROR_OUT_OF_DATE_KHR;
+   if (chain->pm && chain->pm->wake.value)
+      SetEvent(chain->pm->wake.value);
    u_cnd_monotonic_broadcast(&chain->acquire_cond);
    mtx_unlock(&chain->acquire_mutex);
 
@@ -854,6 +869,17 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
       cnd_destroy(&chain->present_worker.cond);
       mtx_destroy(&chain->present_worker.mutex);
       chain->present_worker.enabled = false;
+   }
+
+   if (chain->pm) {
+      if (chain->surface->current_swapchain == chain)
+         wsi_pm_detach(chain->surface);
+      if (chain->pm->info)
+         fprintf(stderr, "[Turnip WSI] PM presents=%llu reuses=%llu\n",
+                 (unsigned long long)chain->pm->presents,
+                 (unsigned long long)chain->pm->reuses);
+      delete chain->pm;
+      chain->pm = nullptr;
    }
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
@@ -919,6 +945,8 @@ wsi_win32_set_image_idle(struct wsi_win32_swapchain *chain,
       chain->status = result;
    result = chain->status;
    image->state = WSI_IMAGE_IDLE;
+   if (chain->pm)
+      SetEvent(chain->pm->wake.value);
    u_cnd_monotonic_broadcast(&chain->acquire_cond);
    mtx_unlock(&chain->acquire_mutex);
    return result;
@@ -1008,12 +1036,66 @@ wsi_win32_is_out_of_date(struct wsi_win32_swapchain *chain)
       return false;
    RECT rc;
    if (!GetClientRect(chain->wnd, &rc))
-      return false;
+      return chain->pm != nullptr;
    uint32_t cur_w = (uint32_t)(rc.right - rc.left);
    uint32_t cur_h = (uint32_t)(rc.bottom - rc.top);
    if (cur_w == 0 || cur_h == 0)
-      return false;
+      return chain->pm != nullptr;
    return (cur_w != chain->created_client_w || cur_h != chain->created_client_h);
+}
+
+static VkResult
+wsi_pm_acquire(wsi_win32_swapchain *chain, uint64_t timeout, uint32_t *index)
+{
+   auto pm = chain->pm;
+   const uint64_t deadline = os_time_get_absolute_timeout(timeout);
+   for (;;) {
+      HANDLE events[2 + ARRAY_SIZE(pm->slots)] = { pm->lost.value, pm->wake.value };
+      DWORD count = 2;
+      mtx_lock(&chain->acquire_mutex);
+      if (WaitForSingleObject(pm->lost.value, 0) != WAIT_TIMEOUT) {
+         InterlockedExchange(&chain->surface->pm_failed, 1);
+         if (chain->status == VK_SUCCESS)
+            chain->status = VK_ERROR_OUT_OF_DATE_KHR;
+      }
+      if (chain->status != VK_SUCCESS) {
+         VkResult status = chain->status;
+         mtx_unlock(&chain->acquire_mutex);
+         return status;
+      }
+      if (wsi_win32_find_idle_image(chain, index)) {
+         mtx_unlock(&chain->acquire_mutex);
+         return VK_SUCCESS;
+      }
+      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+         if (chain->images[i].state != WSI_IMAGE_PRESENTED)
+            continue;
+         auto event = pm->slots[i].available.value;
+         if (WaitForSingleObject(event, 0) == WAIT_OBJECT_0) {
+            chain->images[i].state = WSI_IMAGE_DRAWING;
+            pm->reuses++;
+            *index = i;
+            mtx_unlock(&chain->acquire_mutex);
+            return VK_SUCCESS;
+         }
+         events[count++] = event;
+      }
+      ResetEvent(pm->wake.value);
+      mtx_unlock(&chain->acquire_mutex);
+      if (!timeout)
+         return VK_NOT_READY;
+      uint64_t now = os_time_get_nano();
+      if (now >= deadline)
+         return VK_TIMEOUT;
+      DWORD ms = (DWORD)DIV_ROUND_UP(MIN2(deadline - now, 50000000ull), 1000000);
+      DWORD result = WaitForMultipleObjects(count, events, FALSE, ms);
+      if (result == WAIT_FAILED) {
+         InterlockedExchange(&chain->surface->pm_failed, 1);
+         return VK_ERROR_OUT_OF_DATE_KHR;
+      }
+      if (wsi_win32_is_out_of_date(chain))
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
 }
 
 static VkResult
@@ -1030,6 +1112,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
 
    if (!chain->dxgi && wsi_win32_is_out_of_date(chain))
       return VK_ERROR_OUT_OF_DATE_KHR;
+
+   if (chain->pm)
+      return wsi_pm_acquire(chain, info->timeout, image_index);
 
    /* acquire timeout has to be explicitly handled for sw wsi */
    if (!chain->dxgi)
@@ -1249,8 +1334,26 @@ static VkResult
 wsi_win32_finish_present(struct wsi_win32_swapchain *chain,
                          struct wsi_win32_image *image, VkResult result)
 {
-   if (result == VK_SUCCESS && wsi_win32_status(chain) == VK_SUCCESS)
-      result = wsi_win32_present_image_now(chain, image);
+   if (result == VK_SUCCESS && wsi_win32_status(chain) == VK_SUCCESS) {
+      if (auto pm = chain->pm) {
+         auto &slot = pm->slots[image - chain->images];
+         if (FAILED(pm->surface->SetBuffer(slot.buffer.Get())) ||
+             FAILED(pm->manager->Present())) {
+            InterlockedExchange(&chain->surface->pm_failed, 1);
+            result = VK_ERROR_OUT_OF_DATE_KHR;
+         } else {
+            mtx_lock(&chain->acquire_mutex);
+            image->state = WSI_IMAGE_PRESENTED;
+            pm->presents++;
+            SetEvent(pm->wake.value);
+            result = chain->status;
+            mtx_unlock(&chain->acquire_mutex);
+            return result;
+         }
+      } else {
+         result = wsi_win32_present_image_now(chain, image);
+      }
+   }
    return wsi_win32_set_image_idle(chain, image, result);
 }
 
@@ -1375,9 +1478,6 @@ wsi_win32_surface_create_swapchain_dxgi(
    case VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR:
       alpha_mode = DXGI_ALPHA_MODE_PREMULTIPLIED;
       break;
-   case VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR:
-      alpha_mode = DXGI_ALPHA_MODE_STRAIGHT;
-      break;
    default:
       alpha_mode = DXGI_ALPHA_MODE_UNSPECIFIED;
       break;
@@ -1430,13 +1530,13 @@ wsi_win32_surface_create_swapchain_dxgi(
 }
 
 static VkResult
-wsi_win32_surface_create_swapchain(
+wsi_win32_create_chain(
    VkIcdSurfaceBase *icd_surface,
    VkDevice device,
    struct wsi_device *wsi_device,
    const VkSwapchainCreateInfoKHR *create_info,
    const VkAllocationCallbacks *allocator,
-   struct wsi_swapchain **swapchain_out)
+   struct wsi_swapchain **swapchain_out, bool native)
 {
    wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
    struct wsi_win32 *wsi =
@@ -1481,7 +1581,7 @@ wsi_win32_surface_create_swapchain(
    bool supports_dxgi = wsi->dxgi.factory &&
                         wsi->dxgi.dcomp &&
                         wsi->wsi->win32.get_d3d12_command_queue;
-   struct wsi_base_image_params *image_params = supports_dxgi ?
+   struct wsi_base_image_params *image_params = (supports_dxgi || native) ?
       &dxgi_image_params.base : &cpu_image_params.base;
 
    VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
@@ -1522,11 +1622,18 @@ wsi_win32_surface_create_swapchain(
 
    chain->surface = surface;
 
-   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
+   if (native) {
+      if (!wsi->d3d11.mutex_init || !wsi_pm_init(chain)) {
+         result = VK_ERROR_INITIALIZATION_FAILED;
+         goto fail;
+      }
+      chain->base.image_info.create_mem = wsi_pm_create_memory;
+   } else if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
       if (result != VK_SUCCESS)
          goto fail;
    } else {
+      wsi_pm_detach(surface);
       wsi_win32_try_create_d3d11_swapchain(surface, wsi, create_info, chain);
    }
 
@@ -1566,6 +1673,11 @@ wsi_win32_surface_create_swapchain(
       }
    }
 
+   if (native && !wsi_pm_attach(chain)) {
+      result = VK_ERROR_INITIALIZATION_FAILED;
+      goto fail;
+   }
+
    *swapchain_out = &chain->base;
 
    return VK_SUCCESS;
@@ -1578,6 +1690,25 @@ fail:
    }
    wsi_win32_swapchain_destroy(&chain->base, allocator);
    return result;
+}
+
+static VkResult
+wsi_win32_surface_create_swapchain(
+   VkIcdSurfaceBase *icd_surface,
+   VkDevice device,
+   struct wsi_device *wsi_device,
+   const VkSwapchainCreateInfoKHR *create_info,
+   const VkAllocationCallbacks *allocator,
+   struct wsi_swapchain **swapchain_out)
+{
+   if (wsi_pm_candidate((wsi_win32_surface *)icd_surface, wsi_device, create_info)) {
+      VkResult result = wsi_win32_create_chain(icd_surface, device, wsi_device,
+                                               create_info, allocator, swapchain_out, true);
+      if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)
+         return result;
+   }
+   return wsi_win32_create_chain(icd_surface, device, wsi_device,
+                                 create_info, allocator, swapchain_out, false);
 }
 
 static IDXGIFactory4 *

@@ -142,7 +142,7 @@ if freedreno_kmds.contains('wddm')
   endif
   tu_flags += '-DTU_HAS_WDDM'
   libtu_files += files('tu_knl_wddm.cc')
-  tu_deps += [cc.find_library('gdi32'), cc.find_library('d3d12'), cc.find_library('dxgi')]
+  tu_deps += [cc.find_library('gdi32')]
 endif
 
 if freedreno_kmds.contains('gsl')

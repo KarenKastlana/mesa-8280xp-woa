@@ -283,6 +283,13 @@ VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
 #ifdef TU_HAS_WDDM
 VkResult tu_knl_wddm_load(struct tu_instance *instance);
 void tu_knl_wddm_physical_finish(struct tu_physical_device *device);
+VkResult tu_wddm_import_native_image(VkDevice device, VkImage image, void *handle,
+                                     const void *luid, uint64_t size,
+                                     const VkAllocationCallbacks *alloc,
+                                     VkDeviceMemory *out);
+VkResult tu_wddm_import_native_bo(struct tu_device *dev, struct vk_object_base *base,
+                                  HANDLE handle, const struct tu_image *image,
+                                  uint64_t size, struct tu_bo **out);
 VkResult tu_wddm_import_resource(struct tu_device *dev, struct vk_object_base *base,
                                  HANDLE handle, const struct tu_buffer *buffer,
                                  const struct tu_image *image, struct tu_bo **out);
