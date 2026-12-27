@@ -4,6 +4,23 @@
 
 Tests on 16 December 2026 used a HUAWEI MateBook E Go with Windows 11 on Arm, Snapdragon 8cx Gen 3 and Adreno 690. Two different builds were tested. Both report Vulkan 1.3.363, so the API version alone cannot identify the file.
 
+## December 27, 2026 release
+
+GSL passed 6/6. WDDM passed 6/6 render and visible-window checks, 30/30 external-sharing matrix checks, 3/3 external-fence checks and the default LRZ suite. Each backend used a single ARM64X ICD across ARM64, ARM64EC and x64. The default tests ran with zero `TU_*` variables. Triangle readback SHA-256 was `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`.
+
+| Backend | ZIP | DLL SHA-256 | ZIP SHA-256 |
+| --- | --- | --- | --- |
+| GSL Stable | [mesa-turnip-26.3.1-8280xp-arm64x-20261227.zip](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261227) | `3e73ebac56be4d9b979d68125e42a651284e68e1f2fb1a2d756f79b89cf77f8c` | `2e58843e73f63041e9467dc217d83af6c030ab03e3f681328fc46d6d61c21e0b` |
+| WDDM Preview | [mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261227.zip](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261227) | `6791235ab879c5b1804ef18f32b07a6a6f1e6e1a969632dd3748a0c305a7a572` | `b650674e5fd32bd67ac87235cdb68a62bc3671e6e60229df5e0a920c2861d939` |
+
+Milestone benchmark results from the project’s test runs
+
+- 3DMark Steel Nomad Light Vulkan · **1,039–1,041** at **7.70–7.72 FPS**, about **88%** of native **1,187**.
+- MuMu LuDaShi · **2,173,588 total / 1,587,978 GPU**.
+- MuMu AnTuTu · **1,330,974 total / 261,654 GPU / 246,644 UX**.
+
+Backport revisions in application order · `313ddd8588`, `618abf0fd2`, `51020e05a9`, `08754fd1df`, `02331500d5`, `9f2c8896c8`, `1200b48b1b`, `923686d15f`, `680fc63f05`, `d1ceff6dcc`, `4c745d5d01`, `693ec8a2c1`, `ab82c1be75`, `1eff05051e`, `952d22d4e0`, `5eec0f9bee`, `e3a4070094`.
+
 ## December 23, 2026 release
 
 The supplied Phase 1+2 validation logs record 48 passing cases across ARM64, ARM64EC and x64, including rendering and visible presentation for both ICDs. WDDM external-sharing cases used the extension opt-ins.
