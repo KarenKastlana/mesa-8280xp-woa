@@ -46,7 +46,7 @@ struct Resource {
          vkGetBufferMemoryRequirements(dev, buf, &req);
       } else {
          VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, type};
-         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext, 0, VK_IMAGE_TYPE_2D, format,
+         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, type ? &ext : nullptr, 0, VK_IMAGE_TYPE_2D, format,
                               {width, height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VkImageTiling(tiling), imageUsage};
          VK_OK(vkCreateImage(dev, &ci, nullptr, &img));
          vkGetImageMemoryRequirements(dev, img, &req);
@@ -183,6 +183,45 @@ static uint32_t *mapStage(Resource &obj)
    return static_cast<uint32_t *>(ptr);
 }
 
+// Use a padded row with the first pixel displaced within its cache line.
+static void offsetUpload(Device &d)
+{
+   Resource image(d.dev, 0, VK_IMAGE_TILING_OPTIMAL);
+   image.bind(choose(image.req.memoryTypeBits));
+   const unsigned pitch = width & ~15u;
+   const unsigned rows = height - 4;
+   for (unsigned x : {1u, 15u}) {
+      Resource upload(d.dev), download(d.dev);
+      auto src = mapStage(upload), dst = mapStage(download);
+      for (unsigned i = 0; i < pitch * rows; ++i)
+         src[i] = i * 2654435761u + x;
+      memset(dst, 0, bytes);
+
+      d.begin();
+      VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+         VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image.img, range};
+      vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &barrier);
+      VkBufferImageCopy region{4 * x, pitch, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                               {1, 2, 0}, {pitch - x, rows, 1}};
+      vkCmdCopyBufferToImage(d.cmd, upload.buf, image.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+      barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vkCmdPipelineBarrier(d.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &barrier);
+      region.bufferOffset = 0;
+      vkCmdCopyImageToBuffer(d.cmd, image.img, VK_IMAGE_LAYOUT_GENERAL, download.buf, 1, &region);
+      d.finish();
+      for (unsigned y = 0; y < rows; ++y)
+         CHECK(!memcmp(src + y * pitch + x, dst + y * pitch, (pitch - x) * 4));
+      vkUnmapMemory(d.dev, upload.mem);
+      vkUnmapMemory(d.dev, download.mem);
+      printf("offset upload PASS pitch=%u offset=%u\n", pitch, x * 4);
+   }
+}
+
 static void roundtrip(Device &a, Device &b, int tile, bool reverse)
 {
    Resource x(a.dev, opaque, tile), y(b.dev, opaque, tile);
@@ -311,6 +350,7 @@ int main(int argc, char **argv)
             height = 1080;
             bytes = width * height * 4;
          }
+         offsetUpload(a);
          for (int tile : {-1, int(VK_IMAGE_TILING_LINEAR), int(VK_IMAGE_TILING_OPTIMAL)})
             for (bool reverse : {false, true}) roundtrip(a, b, tile, reverse);
       }

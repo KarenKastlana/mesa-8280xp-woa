@@ -15,6 +15,12 @@ The instance ceiling in `tu_device.cc` is 1.4.363. The physical device property 
 * Vulkan 1.4 [requires at least seven bound descriptor sets](https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-maxBoundDescriptorSets). In Mesa 26.3.1 the A6xx SP and HLSQ graphics and compute bindless base arrays each have five entries in `src/freedreno/registers/adreno/a6xx.xml`. Turnip reserves one by default and reports four. Even all five fall short. The existing backend has no implementation for mapping seven independent sets onto these slots.
 * Vulkan 1.4 also [requires storageBuffer8BitAccess](https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements). A690 inherits `a6xx_gen4` in `freedreno_devices.py`. It has 16-bit storage and INT8 arithmetic, but lacks the Mesa `storage_8bit` capability controlling the R8 SSBO descriptor and compiler path. This driver limitation alone does not establish whether silicon can perform every required access.
 
+## Child windows and transient memory
+
+With `TU_WSI_NATIVE_PM=1`, an opaque RGBA8 UNORM swapchain on a same-process layered, transparent child HWND can use native UBWC buffers. The visual attaches to the child. The original BGRA top-level path remains available. The client size must match and usage must be color attachment with optional transfer destination. Unsupported layouts or failed initialization fall back to normal Win32 presentation. Check for `backend=Native-PM` and `blit=0` with `TU_WSI_INFO=1`. Presentation buffer availability can limit throughput at high frame rates.
+
+WDDM keeps up to six mapped private type-0 allocations per 64 KiB size class through 256 KiB. They become reusable only after completion on every queue and are cleared on reuse. Set `TU_WDDM_BO_CACHE=0` to disable reuse for comparison and `TU_WDDM_PROFILE=1` for paging statistics.
+
 ## Live test
 
 Compile [wddm_present_test.cpp](../scripts/wddm_present_test.cpp) as C++17 against the Mesa Vulkan headers, User32 and the Vulkan loader import library for each target. Select the build's relative-path ICD using process-local `VK_DRIVER_FILES` and `VK_ICD_FILENAMES`. Use a visible desktop and a 12-second process watchdog. Set `TU_WSI_INFO=1` to check which backend actually ran. Start each row with unrelated Turnip overrides cleared.
@@ -22,12 +28,15 @@ Compile [wddm_present_test.cpp](../scripts/wddm_present_test.cpp) as C++17 again
 | Argument | Additional environment | Check |
 | --- | --- | --- |
 | none | none | D3D11 flip FIFO, resize |
+| `--child` | `TU_WSI_NATIVE_PM=1` | 2305 × 1441 RGBA8 layered child, native PM, resize |
 | `--lost` | none | Destroyed HWND |
 | `--sync` | `TU_WSI_SYNC=1` | Synchronous presentation |
 | none | `TU_WSI_GDI=1` | GDI direct DIB |
 | none | `TU_WSI_NATIVE_PM=1` | Native PM with UBWC, zero blits |
 | `--disabled` | `TU_WDDM_PRESENT_WAIT=0` | Extension, feature and device command absent, ordinary presents work |
 | `--burst` | none | 20-image mailbox FIFO ordering under a blocked submission |
+
+For the child test embed [the compatibility manifest](../scripts/wddm_present_test.manifest) using the linker options `/MANIFEST:EMBED /MANIFESTINPUT:wddm_present_test.manifest`. The test checks that Windows retained the layered style.
 
 The asynchronous tests hold GPU work behind a timeline semaphore. They check zero and 5 ms waits before signaling it, then infinite and finite success, sparse 64-bit IDs and ID zero. A second blocked submission stays pending while resize or window destruction interrupts a waiter.
 

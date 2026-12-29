@@ -2972,6 +2972,25 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
 
       uint64_t src_va = vk_buffer_address(&src_buffer->vk, info->bufferOffset) + layer_size * i;
       bool unaligned = (src_va & 63) || (pitch & 63);
+#ifdef TU_HAS_WDDM
+      /* With aligned stride every row has the same byte displacement.
+       * Use the row fallback's aligned base and X offset once for the
+       * whole rectangle if the expanded source still fits the pitch.
+       */
+      if (CHIP == A6XX && unaligned && !(pitch & 63) &&
+          dst_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
+          ops == &r2d_ops<CHIP> && copy_rot == ROTATE_0 &&
+          extent.height > 1 && !(src_va & 3)) {
+         const uint32_t x = (src_va & 63) / block_size;
+         if (x + extent.width <= MIN2(src_width, MAX_VIEWPORT_SIZE)) {
+            ops->src_buffer(cmd, cs, src_format, src_va & ~63ull, pitch,
+                            x + extent.width, extent.height, dst_format);
+            coords(ops, cmd, cs, offset, (VkOffset3D) { (int32_t)x, 0, 0 }, extent);
+            ops->run(cmd, cs);
+            continue;
+         }
+      }
+#endif
       if (!has_unaligned && unaligned) {
          for (uint32_t y = 0; y < extent.height; y++) {
             uint32_t x = (src_va & 63) / block_size;

@@ -719,8 +719,6 @@ wsi_win32_ensure_d3d11_locked(struct wsi_win32 *wsi)
    return true;
 }
 
-#include "wsi_win32_pm.h"
-
 static DXGI_FORMAT
 wsi_win32_vk_to_dxgi_format(VkFormat fmt)
 {
@@ -735,6 +733,8 @@ wsi_win32_vk_to_dxgi_format(VkFormat fmt)
       return DXGI_FORMAT_UNKNOWN;
    }
 }
+
+#include "wsi_win32_pm.h"
 
 static void
 wsi_win32_try_create_d3d11_swapchain(wsi_win32_surface *surface,
@@ -1774,7 +1774,17 @@ wsi_win32_surface_create_swapchain(
    const VkAllocationCallbacks *allocator,
    struct wsi_swapchain **swapchain_out)
 {
-   if (wsi_pm_candidate((wsi_win32_surface *)icd_surface, wsi_device, create_info)) {
+   const bool candidate =
+      wsi_pm_candidate((wsi_win32_surface *)icd_surface, wsi_device, create_info);
+   const char *info = getenv("TU_WSI_INFO");
+   if (info && info[0] == '1') {
+      fprintf(stderr, "[Turnip WSI] PM candidate=%d format=%u usage=%llu images=%u "
+              "alpha=%u flags=%u\n", candidate, (unsigned)create_info->imageFormat,
+              (unsigned long long)vk_swapchain_usage_flags(create_info),
+              create_info->minImageCount, (unsigned)create_info->compositeAlpha,
+              create_info->flags);
+   }
+   if (candidate) {
       VkResult result = wsi_win32_create_chain(icd_surface, device, wsi_device,
                                                create_info, allocator, swapchain_out, true);
       if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)

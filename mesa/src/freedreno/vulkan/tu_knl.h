@@ -70,6 +70,7 @@ struct tu_bo {
    uint32_t wddm_shared_resource;
    HANDLE wddm_export_handle;
    bool wddm_host_ptr;
+   bool wddm_reusable;
 #endif
 
    bool implicit_sync : 1;

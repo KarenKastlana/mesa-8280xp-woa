@@ -1021,7 +1021,33 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
        ops = &r3d_ops<CHIP>;
        blit_param = R3D_COPY;
        has_unaligned = false;
-@@ -3379,6 +3390,16 @@ image_is_r8g8(struct tu_image *image)
+@@ -2961,6 +2972,25 @@ tu_copy_buffer_to_image(struct tu_cmd_buffer *cmd,
+
+       uint64_t src_va = vk_buffer_address(&src_buffer->vk, info->bufferOffset) + layer_size * i;
+       bool unaligned = (src_va & 63) || (pitch & 63);
++#ifdef TU_HAS_WDDM
++      /* With aligned stride every row has the same byte displacement.
++       * Use the row fallback's aligned base and X offset once for the
++       * whole rectangle if the expanded source still fits the pitch.
++       */
++      if (CHIP == A6XX && unaligned && !(pitch & 63) &&
++          dst_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
++          ops == &r2d_ops<CHIP> && copy_rot == ROTATE_0 &&
++          extent.height > 1 && !(src_va & 3)) {
++         const uint32_t x = (src_va & 63) / block_size;
++         if (x + extent.width <= MIN2(src_width, MAX_VIEWPORT_SIZE)) {
++            ops->src_buffer(cmd, cs, src_format, src_va & ~63ull, pitch,
++                            x + extent.width, extent.height, dst_format);
++            coords(ops, cmd, cs, offset, (VkOffset3D) { (int32_t)x, 0, 0 }, extent);
++            ops->run(cmd, cs);
++            continue;
++         }
++      }
++#endif
+       if (!has_unaligned && unaligned) {
+          for (uint32_t y = 0; y < extent.height; y++) {
+             uint32_t x = (src_va & 63) / block_size;
+@@ -3379,6 +3409,16 @@ image_is_r8g8(struct tu_image *image)
        vk_format_get_nr_components(image->vk.format) == 2;
  }
  
@@ -1038,7 +1064,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
  template <chip CHIP>
  static void
  tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
-@@ -3456,7 +3477,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
+@@ -3456,7 +3496,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
        src_format = dst_format;
     } else if (!dst_image->layout[0].tile_mode) {
        dst_format = src_format;
@@ -1048,7 +1074,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
        /* We can't currently copy r8g8 images to/from other cpp=2 images,
         * due to the different tile layout.
         */
-@@ -3862,15 +3884,22 @@ copy_buffer(struct tu_cmd_buffer *cmd,
+@@ -3862,15 +3903,22 @@ copy_buffer(struct tu_cmd_buffer *cmd,
        uint32_t src_x = (src_va & 63) / block_size;
        uint32_t dst_x = (dst_va & 63) / block_size;
        uint32_t width = MIN2(MIN2(blocks, 0x4000 - src_x), 0x4000 - dst_x);
@@ -1077,7 +1103,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     }
  
     ops->teardown(cmd, cs);
-@@ -3907,6 +3936,36 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+@@ -3907,6 +3955,36 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
        block_size = MIN2(block_size, region_block_size);
     }
  
@@ -1114,7 +1140,7 @@ diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_cle
     bool unaligned_store = false;
     uint32_t total_size = 0;
     for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
-@@ -5704,6 +5763,15 @@ blit_can_resolve(VkFormat format)
+@@ -5704,6 +5782,15 @@ blit_can_resolve(VkFormat format)
     case VK_FORMAT_R8G8_UINT:
     case VK_FORMAT_R8G8_SINT:
     case VK_FORMAT_R8G8_SRGB:
@@ -2801,7 +2827,7 @@ diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
 diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -58,6 +58,19 @@ struct tu_bo {
+@@ -58,6 +58,20 @@ struct tu_bo {
      */
     int shared_fd;
  #endif
@@ -2817,11 +2843,12 @@ diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
 +   uint32_t wddm_shared_resource;
 +   HANDLE wddm_export_handle;
 +   bool wddm_host_ptr;
++   bool wddm_reusable;
 +#endif
  
     bool implicit_sync : 1;
     bool never_unmap : 1;
-@@ -269,6 +282,30 @@ void tu_sparse_vma_finish(struct tu_device *device,
+@@ -269,6 +283,30 @@ void tu_sparse_vma_finish(struct tu_device *device,
                            struct tu_sparse_vma *vma);
  
  VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
@@ -4639,7 +4666,7 @@ diff --git a/src/freedreno/vulkan/tu_knl_wddm.cc b/src/freedreno/vulkan/tu_knl_w
 new file mode 100644
 --- /dev/null
 +++ b/src/freedreno/vulkan/tu_knl_wddm.cc
-@@ -0,0 +1,1960 @@
+@@ -0,0 +1,2044 @@
 +/* Experimental SC8280XP backend. Adapted from strongtz/mesa
 + * 16f87fbcc8e1aced8b2778e4df639762974f9e34, src/freedreno/vulkan/tu_knl_wddm.cc.
 + * Keep the existing Win32 presentation path. QCT 4.49 only.
@@ -4737,7 +4764,7 @@ new file mode 100644
 +struct wddm_profile {
 +   bool enabled = false;
 +   uint64_t submits = 0, paging_ns = 0, retire_ns = 0, sync_ns = 0;
-+   uint64_t retired = 0, paging_calls = 0, paging_blocks = 0;
++   uint64_t retired = 0, reuse_hits = 0, paging_calls = 0, paging_blocks = 0;
 +   int64_t last_ns = 0;
 +
 +   void report(bool final)
@@ -4750,11 +4777,12 @@ new file mode 100644
 +         return;
 +      fprintf(stderr, "[WDDM-PROFILE] %s submits=%llu paging_ms=%.3f "
 +              "retire_ms=%.3f sync_ms=%.3f retired=%llu paging_calls=%llu "
-+              "paging_blocks=%llu\n",
++              "paging_blocks=%llu reuse_hits=%llu\n",
 +              final ? "final" : "total", (unsigned long long)n,
 +              p_atomic_read(&paging_ns) / 1e6, p_atomic_read(&retire_ns) / 1e6, p_atomic_read(&sync_ns) / 1e6,
 +              (unsigned long long)p_atomic_read(&retired), (unsigned long long)p_atomic_read(&paging_calls),
-+              (unsigned long long)p_atomic_read(&paging_blocks));
++              (unsigned long long)p_atomic_read(&paging_blocks),
++              (unsigned long long)p_atomic_read(&reuse_hits));
 +   }
 +};
 +
@@ -4786,6 +4814,15 @@ new file mode 100644
 +   ComPtr<ID3D12Device> external_memory_device;
 +   std::vector<wddm_queue_completion> completions;
 +   std::vector<wddm_retired_bo> retired;
++   /* Four 64 KiB size classes, at most 3.75 MiB per device.
++    * Only completed, mapped, private type-0 BOs enter these lists.
++    * Both the lists and their counts are protected by retire_lock.
++    */
++   struct {
++      struct tu_bo *entries[6];
++      unsigned count;
++   } reuse[4];
++   bool reuse_enabled;
 +   bool log_failures;
 +   wddm_submit_diagnostic last_submit;
 +   /* Protected by retire_lock. Ownership passes to the first hang reporter. */
@@ -5247,6 +5284,41 @@ new file mode 100644
 +static void wddm_bo_release(struct tu_device *dev, struct tu_bo *bo);
 +
 +static void
++wddm_drain_reuse(struct tu_device *dev)
++{
++   auto w = dev->wddm;
++   decltype(w->reuse) pending;
++   AcquireSRWLockExclusive(&w->retire_lock);
++   memcpy(pending, w->reuse, sizeof(pending));
++   memset(w->reuse, 0, sizeof(w->reuse));
++   ReleaseSRWLockExclusive(&w->retire_lock);
++   for (auto &bin : pending)
++      while (bin.count)
++         wddm_bo_release(dev, bin.entries[--bin.count]);
++}
++
++static struct tu_bo *
++wddm_take_reusable(struct tu_device *dev, uint64_t size)
++{
++   auto w = dev->wddm;
++   auto &bin = w->reuse[size / 65536 - 1];
++   AcquireSRWLockExclusive(&w->retire_lock);
++   auto bo = bin.count ? bin.entries[--bin.count] : nullptr;
++   ReleaseSRWLockExclusive(&w->retire_lock);
++   if (bo) {
++      /* Preserve fresh allocation contents, including zero-initialization.
++       * The previous owner is finished on every queue, and type 0 is
++       * host coherent. Never clear memory while holding retire_lock.
++       */
++      if (w->profile.enabled)
++         p_atomic_inc(&w->profile.reuse_hits);
++      memset(bo->map, 0, size);
++      MemoryBarrier();
++   }
++   return bo;
++}
++
++static void
 +wddm_collect_retired(struct tu_device *dev)
 +{
 +   if (vk_device_is_lost_no_report(&dev->vk))
@@ -5260,6 +5332,7 @@ new file mode 100644
 +   size_t count = 0;
 +   std::vector<struct tu_bo *> overflow;
 +   AcquireSRWLockExclusive(&w->retire_lock);
++   const size_t before = w->retired.size();
 +   for (size_t i = 0; i < w->retired.size();) {
 +      auto &entry = w->retired[i];
 +      bool complete = true;
@@ -5274,24 +5347,35 @@ new file mode 100644
 +         i++;
 +         continue;
 +      }
-+      if (count < ARRAY_SIZE(ready))
-+         ready[count++] = entry.bo;
-+      else
-+         overflow.push_back(entry.bo);
++      auto bo = entry.bo;
++      if (bo->wddm_reusable && bo->map) {
++         auto &bin = w->reuse[bo->size / 65536 - 1];
++         if (bin.count < ARRAY_SIZE(bin.entries)) {
++            bo->base = nullptr;
++            bo->name = nullptr;
++            bin.entries[bin.count++] = bo;
++            bo = nullptr;
++         }
++      }
++      if (bo && count < ARRAY_SIZE(ready))
++         ready[count++] = bo;
++      else if (bo)
++         overflow.push_back(bo);
 +      if (i + 1 != w->retired.size())
 +         entry = std::move(w->retired.back());
 +      w->retired.pop_back();
 +   }
++   const size_t completed = before - w->retired.size();
 +   ReleaseSRWLockExclusive(&w->retire_lock);
 +
++   if (completed && w->profile.enabled)
++      p_atomic_add(&w->profile.retired, completed);
 +   if (count) {
 +      MemoryBarrier();
 +      for (size_t i = 0; i < count; i++)
 +         wddm_bo_release(dev, ready[i]);
 +      for (auto bo : overflow)
 +         wddm_bo_release(dev, bo);
-+      if (w->profile.enabled)
-+         p_atomic_add(&w->profile.retired, count + overflow.size());
 +   }
 +}
 +
@@ -5359,6 +5443,7 @@ new file mode 100644
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +   const char *profile = getenv("TU_WDDM_PROFILE");
 +   w->profile.enabled = profile && !strcmp(profile, "1");
++   w->reuse_enabled = debug_get_bool_option("TU_WDDM_BO_CACHE", true);
 +   if (w->profile.enabled)
 +      w->profile.last_ns = os_time_get_nano();
 +   w->log_failures = getenv("TU_WDDM_FAILURE_LOG") != NULL;
@@ -5432,6 +5517,7 @@ new file mode 100644
 +   if (!device->wddm)
 +      return;
 +   wddm_collect_retired(device);
++   wddm_drain_reuse(device);
 +   /* All queue contexts have been closed. Lost devices may have markers
 +    * that will never signal. Leave those allocations and mappings to KMT
 +    * device teardown instead of explicitly releasing unfinished BOs.
@@ -5551,7 +5637,9 @@ new file mode 100644
 +   const uint32_t color = fdl_surface_offset(l, 0, 0);
 +   const uint32_t flags = fdl_ubwc_offset(l, 0, 0);
 +   bool valid = data[0] == sizeof(data) && data[4] == size && data[6] == 65536 &&
-+      data[15] == 0x200 && data[17] == DXGI_FORMAT_B8G8R8A8_UNORM &&
++      data[15] == 0x200 &&
++      data[17] == (image->vk.format == VK_FORMAT_R8G8B8A8_UNORM ?
++                   DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM) &&
 +      data[18] == 2 && data[35] == 0x18 &&
 +      data[57] == image->vk.extent.width && data[58] == image->vk.extent.height &&
 +      data[59] == pitch && data[60] * 4ull == pitch && data[61] >= data[58] &&
@@ -5673,7 +5761,8 @@ new file mode 100644
 +   if (config.highest_bank_bit != 16 || config.bank_swizzle_levels != 6 ||
 +       config.macrotile_mode != FDL_MACROTILE_8_CHANNEL ||
 +       (image->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
-+        image->vk.format != VK_FORMAT_B8G8R8A8_SRGB) ||
++        image->vk.format != VK_FORMAT_B8G8R8A8_SRGB &&
++        image->vk.format != VK_FORMAT_R8G8B8A8_UNORM) ||
 +       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
 +       !fdl_ubwc_enabled(&image->layout[0], 0) || !fdl_tile_mode(&image->layout[0], 0) ||
 +       size != align64(image->total_size, 65536) || size > UINT32_MAX)
@@ -5732,10 +5821,32 @@ new file mode 100644
 +      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +   if (requested_va && (requested_va & (MAX2(alignment, 4096) - 1)))
 +      return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
++   auto w = dev->wddm;
++   if (requested_va && w->reuse_enabled)
++      wddm_drain_reuse(dev);
++
++   const uint64_t alloc_size = host ? size : align64(size, 65536);
++   const bool reusable = w->reuse_enabled && !host && !opaque &&
++      !requested_va && alignment == 65536 && flags == TU_BO_ALLOC_NO_FLAGS &&
++      base && base->type == VK_OBJECT_TYPE_DEVICE_MEMORY &&
++      properties == dev->physical_device->memory.types[0] &&
++      alloc_size && alloc_size <= ARRAY_SIZE(w->reuse) * 65536;
++   if (reusable) {
++      if (auto cached = wddm_take_reusable(dev, alloc_size)) {
++         cached->refcnt = 1;
++         cached->base = base;
++         cached->name = tu_debug_bos_add(dev, cached->size, name);
++         tu_dump_bo_init(dev, cached);
++         *out = cached;
++         return VK_SUCCESS;
++      }
++   }
++
 +   auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
 +   if (!bo)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
-+   bo->size = host ? size : align64(size, 65536);
++   bo->size = alloc_size;
++   bo->wddm_reusable = reusable;
 +   alignas(8) uint32_t data[304 / 4] = {};
 +   data[0] = sizeof(data);
 +   data[4] = bo->size;
@@ -8767,8 +8878,6 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +   return true;
 +}
 +
-+#include "wsi_win32_pm.h"
-+
 +static DXGI_FORMAT
 +wsi_win32_vk_to_dxgi_format(VkFormat fmt)
 +{
@@ -8783,6 +8892,8 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +      return DXGI_FORMAT_UNKNOWN;
 +   }
 +}
++
++#include "wsi_win32_pm.h"
 +
 +static void
 +wsi_win32_try_create_d3d11_swapchain(wsi_win32_surface *surface,
@@ -9476,9 +9587,9 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     }
 -   if (!StretchBlt(chain->chain_dc, 0, 0, chain->extent.width, chain->extent.height, image->sw.dc, 0, 0, chain->extent.width, chain->extent.height, SRCCOPY))
 -      chain->status = VK_ERROR_MEMORY_MAP_FAILED;
- 
--   wsi_win32_set_image_idle(chain, image);
 -
+-   wsi_win32_set_image_idle(chain, image);
+
 -   return chain->status;
 +   return result == VK_SUCCESS ? wsi_win32_window_status(chain) : result;
  }
@@ -9601,7 +9712,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -1036,6 +1765,25 @@ fail:
+@@ -1036,6 +1765,35 @@ fail:
     return result;
  }
  
@@ -9614,7 +9725,17 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
 +   const VkAllocationCallbacks *allocator,
 +   struct wsi_swapchain **swapchain_out)
 +{
-+   if (wsi_pm_candidate((wsi_win32_surface *)icd_surface, wsi_device, create_info)) {
++   const bool candidate =
++      wsi_pm_candidate((wsi_win32_surface *)icd_surface, wsi_device, create_info);
++   const char *info = getenv("TU_WSI_INFO");
++   if (info && info[0] == '1') {
++      fprintf(stderr, "[Turnip WSI] PM candidate=%d format=%u usage=%llu images=%u "
++              "alpha=%u flags=%u\n", candidate, (unsigned)create_info->imageFormat,
++              (unsigned long long)vk_swapchain_usage_flags(create_info),
++              create_info->minImageCount, (unsigned)create_info->compositeAlpha,
++              create_info->flags);
++   }
++   if (candidate) {
 +      VkResult result = wsi_win32_create_chain(icd_surface, device, wsi_device,
 +                                               create_info, allocator, swapchain_out, true);
 +      if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST)
@@ -9627,7 +9748,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
  static IDXGIFactory4 *
  dxgi_get_factory(bool debug)
  {
-@@ -1109,6 +1857,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -1109,6 +1867,9 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;
  
@@ -9637,7 +9758,7 @@ diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win
     if (!wsi_device->sw) {
        wsi->dxgi.factory = dxgi_get_factory(WSI_DEBUG & WSI_DEBUG_DXGI);
        if (!wsi->dxgi.factory) {
-@@ -1157,5 +1908,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
+@@ -1157,5 +1918,16 @@ wsi_win32_finish_wsi(struct wsi_device *wsi_device,
     if (wsi->dxgi.dcomp)
        wsi->dxgi.dcomp->Release();
  
@@ -9658,7 +9779,7 @@ diff --git a/src/vulkan/wsi/wsi_win32_pm.h b/src/vulkan/wsi/wsi_win32_pm.h
 new file mode 100644
 --- /dev/null
 +++ b/src/vulkan/wsi/wsi_win32_pm.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,219 @@
 +using Microsoft::WRL::ComPtr;
 +
 +struct pm_module {
@@ -9709,13 +9830,9 @@ new file mode 100644
 +   DWORD pid = 0;
 +   const auto usage = vk_swapchain_usage_flags(ci);
 +   if (!IsWindow(wnd) || !GetWindowThreadProcessId(wnd, &pid) ||
-+       pid != GetCurrentProcessId() || GetAncestor(wnd, GA_ROOT) != wnd ||
-+       (GetWindowLongPtrW(wnd, GWL_STYLE) & WS_CHILD) ||
-+       (GetWindowLongPtrW(wnd, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) ||
++       pid != GetCurrentProcessId() ||
 +       !GetClientRect(wnd, &rect) || !ci->imageExtent.width || !ci->imageExtent.height ||
 +       ci->imageExtent.width != (UINT)rect.right || ci->imageExtent.height != (UINT)rect.bottom ||
-+       (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
-+        ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
 +       ci->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
 +       ci->imageArrayLayers != 1 || ci->flags || ci->minImageCount < 2 ||
 +       ci->minImageCount > ARRAY_SIZE(((wsi_win32_pm *)0)->slots) ||
@@ -9726,6 +9843,21 @@ new file mode 100644
 +                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
 +       vk_find_struct_const(ci->pNext, IMAGE_COMPRESSION_CONTROL_EXT))
 +      return false;
++
++   /* Keep the original top-level policy. The child path was validated
++    * with an opaque RGBA surface on a layered, click-through HWND.
++    * Attach the visual to that HWND so its parent retains its own tree.
++    */
++   const DWORD mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
++   const DWORD ex = GetWindowLongPtrW(wnd, GWL_EXSTYLE);
++   if (GetWindowLongPtrW(wnd, GWL_STYLE) & WS_CHILD) {
++      if ((ex & mask) != mask || ci->imageFormat != VK_FORMAT_R8G8B8A8_UNORM)
++         return false;
++   } else if (GetAncestor(wnd, GA_ROOT) != wnd || (ex & mask) ||
++              (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
++               ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)) {
++      return false;
++   }
 +
 +   return wsi_win32_can_use_d3d11_dxgi(true);
 +}
@@ -9818,7 +9950,7 @@ new file mode 100644
 +   desc.Width = chain->extent.width;
 +   desc.Height = chain->extent.height;
 +   desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
-+   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++   desc.Format = wsi_win32_vk_to_dxgi_format(chain->image_format);
 +   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 +   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 +   auto allocation = pm->allocator->GetResourceAllocationInfo(0, 1, &desc);
@@ -9867,4 +9999,3 @@ new file mode 100644
 +              (unsigned)chain->base.blit.type);
 +   return true;
 +}
-+

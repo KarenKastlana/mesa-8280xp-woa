@@ -48,13 +48,9 @@ wsi_pm_candidate(wsi_win32_surface *surface, wsi_device *wsi,
    DWORD pid = 0;
    const auto usage = vk_swapchain_usage_flags(ci);
    if (!IsWindow(wnd) || !GetWindowThreadProcessId(wnd, &pid) ||
-       pid != GetCurrentProcessId() || GetAncestor(wnd, GA_ROOT) != wnd ||
-       (GetWindowLongPtrW(wnd, GWL_STYLE) & WS_CHILD) ||
-       (GetWindowLongPtrW(wnd, GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) ||
+       pid != GetCurrentProcessId() ||
        !GetClientRect(wnd, &rect) || !ci->imageExtent.width || !ci->imageExtent.height ||
        ci->imageExtent.width != (UINT)rect.right || ci->imageExtent.height != (UINT)rect.bottom ||
-       (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
-        ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB) ||
        ci->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
        ci->imageArrayLayers != 1 || ci->flags || ci->minImageCount < 2 ||
        ci->minImageCount > ARRAY_SIZE(((wsi_win32_pm *)0)->slots) ||
@@ -65,6 +61,21 @@ wsi_pm_candidate(wsi_win32_surface *surface, wsi_device *wsi,
                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
        vk_find_struct_const(ci->pNext, IMAGE_COMPRESSION_CONTROL_EXT))
       return false;
+
+   /* Keep the original top-level policy. The child path was validated
+    * with an opaque RGBA surface on a layered, click-through HWND.
+    * Attach the visual to that HWND so its parent retains its own tree.
+    */
+   const DWORD mask = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+   const DWORD ex = GetWindowLongPtrW(wnd, GWL_EXSTYLE);
+   if (GetWindowLongPtrW(wnd, GWL_STYLE) & WS_CHILD) {
+      if ((ex & mask) != mask || ci->imageFormat != VK_FORMAT_R8G8B8A8_UNORM)
+         return false;
+   } else if (GetAncestor(wnd, GA_ROOT) != wnd || (ex & mask) ||
+              (ci->imageFormat != VK_FORMAT_B8G8R8A8_UNORM &&
+               ci->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)) {
+      return false;
+   }
 
    return wsi_win32_can_use_d3d11_dxgi(true);
 }
@@ -157,7 +168,7 @@ wsi_pm_create_memory(const struct wsi_swapchain *base,
    desc.Width = chain->extent.width;
    desc.Height = chain->extent.height;
    desc.MipLevels = desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
-   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   desc.Format = wsi_win32_vk_to_dxgi_format(chain->image_format);
    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
    auto allocation = pm->allocator->GetResourceAllocationInfo(0, 1, &desc);
@@ -206,4 +217,3 @@ wsi_pm_attach(wsi_win32_swapchain *chain)
               (unsigned)chain->base.blit.type);
    return true;
 }
-

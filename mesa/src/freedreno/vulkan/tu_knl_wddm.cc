@@ -95,7 +95,7 @@ struct wddm_pm4_ring {
 struct wddm_profile {
    bool enabled = false;
    uint64_t submits = 0, paging_ns = 0, retire_ns = 0, sync_ns = 0;
-   uint64_t retired = 0, paging_calls = 0, paging_blocks = 0;
+   uint64_t retired = 0, reuse_hits = 0, paging_calls = 0, paging_blocks = 0;
    int64_t last_ns = 0;
 
    void report(bool final)
@@ -108,11 +108,12 @@ struct wddm_profile {
          return;
       fprintf(stderr, "[WDDM-PROFILE] %s submits=%llu paging_ms=%.3f "
               "retire_ms=%.3f sync_ms=%.3f retired=%llu paging_calls=%llu "
-              "paging_blocks=%llu\n",
+              "paging_blocks=%llu reuse_hits=%llu\n",
               final ? "final" : "total", (unsigned long long)n,
               p_atomic_read(&paging_ns) / 1e6, p_atomic_read(&retire_ns) / 1e6, p_atomic_read(&sync_ns) / 1e6,
               (unsigned long long)p_atomic_read(&retired), (unsigned long long)p_atomic_read(&paging_calls),
-              (unsigned long long)p_atomic_read(&paging_blocks));
+              (unsigned long long)p_atomic_read(&paging_blocks),
+              (unsigned long long)p_atomic_read(&reuse_hits));
    }
 };
 
@@ -144,6 +145,15 @@ struct tu_wddm_device {
    ComPtr<ID3D12Device> external_memory_device;
    std::vector<wddm_queue_completion> completions;
    std::vector<wddm_retired_bo> retired;
+   /* Four 64 KiB size classes, at most 3.75 MiB per device.
+    * Only completed, mapped, private type-0 BOs enter these lists.
+    * Both the lists and their counts are protected by retire_lock.
+    */
+   struct {
+      struct tu_bo *entries[6];
+      unsigned count;
+   } reuse[4];
+   bool reuse_enabled;
    bool log_failures;
    wddm_submit_diagnostic last_submit;
    /* Protected by retire_lock. Ownership passes to the first hang reporter. */
@@ -605,6 +615,41 @@ static const struct vk_sync_type wddm_external_fence_type = [] {
 static void wddm_bo_release(struct tu_device *dev, struct tu_bo *bo);
 
 static void
+wddm_drain_reuse(struct tu_device *dev)
+{
+   auto w = dev->wddm;
+   decltype(w->reuse) pending;
+   AcquireSRWLockExclusive(&w->retire_lock);
+   memcpy(pending, w->reuse, sizeof(pending));
+   memset(w->reuse, 0, sizeof(w->reuse));
+   ReleaseSRWLockExclusive(&w->retire_lock);
+   for (auto &bin : pending)
+      while (bin.count)
+         wddm_bo_release(dev, bin.entries[--bin.count]);
+}
+
+static struct tu_bo *
+wddm_take_reusable(struct tu_device *dev, uint64_t size)
+{
+   auto w = dev->wddm;
+   auto &bin = w->reuse[size / 65536 - 1];
+   AcquireSRWLockExclusive(&w->retire_lock);
+   auto bo = bin.count ? bin.entries[--bin.count] : nullptr;
+   ReleaseSRWLockExclusive(&w->retire_lock);
+   if (bo) {
+      /* Preserve fresh allocation contents, including zero-initialization.
+       * The previous owner is finished on every queue, and type 0 is
+       * host coherent. Never clear memory while holding retire_lock.
+       */
+      if (w->profile.enabled)
+         p_atomic_inc(&w->profile.reuse_hits);
+      memset(bo->map, 0, size);
+      MemoryBarrier();
+   }
+   return bo;
+}
+
+static void
 wddm_collect_retired(struct tu_device *dev)
 {
    if (vk_device_is_lost_no_report(&dev->vk))
@@ -618,6 +663,7 @@ wddm_collect_retired(struct tu_device *dev)
    size_t count = 0;
    std::vector<struct tu_bo *> overflow;
    AcquireSRWLockExclusive(&w->retire_lock);
+   const size_t before = w->retired.size();
    for (size_t i = 0; i < w->retired.size();) {
       auto &entry = w->retired[i];
       bool complete = true;
@@ -632,24 +678,35 @@ wddm_collect_retired(struct tu_device *dev)
          i++;
          continue;
       }
-      if (count < ARRAY_SIZE(ready))
-         ready[count++] = entry.bo;
-      else
-         overflow.push_back(entry.bo);
+      auto bo = entry.bo;
+      if (bo->wddm_reusable && bo->map) {
+         auto &bin = w->reuse[bo->size / 65536 - 1];
+         if (bin.count < ARRAY_SIZE(bin.entries)) {
+            bo->base = nullptr;
+            bo->name = nullptr;
+            bin.entries[bin.count++] = bo;
+            bo = nullptr;
+         }
+      }
+      if (bo && count < ARRAY_SIZE(ready))
+         ready[count++] = bo;
+      else if (bo)
+         overflow.push_back(bo);
       if (i + 1 != w->retired.size())
          entry = std::move(w->retired.back());
       w->retired.pop_back();
    }
+   const size_t completed = before - w->retired.size();
    ReleaseSRWLockExclusive(&w->retire_lock);
 
+   if (completed && w->profile.enabled)
+      p_atomic_add(&w->profile.retired, completed);
    if (count) {
       MemoryBarrier();
       for (size_t i = 0; i < count; i++)
          wddm_bo_release(dev, ready[i]);
       for (auto bo : overflow)
          wddm_bo_release(dev, bo);
-      if (w->profile.enabled)
-         p_atomic_add(&w->profile.retired, count + overflow.size());
    }
 }
 
@@ -717,6 +774,7 @@ wddm_device_init(struct tu_device *device)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    const char *profile = getenv("TU_WDDM_PROFILE");
    w->profile.enabled = profile && !strcmp(profile, "1");
+   w->reuse_enabled = debug_get_bool_option("TU_WDDM_BO_CACHE", true);
    if (w->profile.enabled)
       w->profile.last_ns = os_time_get_nano();
    w->log_failures = getenv("TU_WDDM_FAILURE_LOG") != NULL;
@@ -790,6 +848,7 @@ wddm_device_finish(struct tu_device *device)
    if (!device->wddm)
       return;
    wddm_collect_retired(device);
+   wddm_drain_reuse(device);
    /* All queue contexts have been closed. Lost devices may have markers
     * that will never signal. Leave those allocations and mappings to KMT
     * device teardown instead of explicitly releasing unfinished BOs.
@@ -909,7 +968,9 @@ wddm_pm_layout_matches(const tu_image *image, uint64_t size,
    const uint32_t color = fdl_surface_offset(l, 0, 0);
    const uint32_t flags = fdl_ubwc_offset(l, 0, 0);
    bool valid = data[0] == sizeof(data) && data[4] == size && data[6] == 65536 &&
-      data[15] == 0x200 && data[17] == DXGI_FORMAT_B8G8R8A8_UNORM &&
+      data[15] == 0x200 &&
+      data[17] == (image->vk.format == VK_FORMAT_R8G8B8A8_UNORM ?
+                   DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM) &&
       data[18] == 2 && data[35] == 0x18 &&
       data[57] == image->vk.extent.width && data[58] == image->vk.extent.height &&
       data[59] == pitch && data[60] * 4ull == pitch && data[61] >= data[58] &&
@@ -1031,7 +1092,8 @@ tu_wddm_import_native_bo(struct tu_device *dev, struct vk_object_base *base,
    if (config.highest_bank_bit != 16 || config.bank_swizzle_levels != 6 ||
        config.macrotile_mode != FDL_MACROTILE_8_CHANNEL ||
        (image->vk.format != VK_FORMAT_B8G8R8A8_UNORM &&
-        image->vk.format != VK_FORMAT_B8G8R8A8_SRGB) ||
+        image->vk.format != VK_FORMAT_B8G8R8A8_SRGB &&
+        image->vk.format != VK_FORMAT_R8G8B8A8_UNORM) ||
        image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        !fdl_ubwc_enabled(&image->layout[0], 0) || !fdl_tile_mode(&image->layout[0], 0) ||
        size != align64(image->total_size, 65536) || size > UINT32_MAX)
@@ -1090,10 +1152,32 @@ wddm_create_bo(struct tu_device *dev, struct vk_object_base *base,
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    if (requested_va && (requested_va & (MAX2(alignment, 4096) - 1)))
       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+   auto w = dev->wddm;
+   if (requested_va && w->reuse_enabled)
+      wddm_drain_reuse(dev);
+
+   const uint64_t alloc_size = host ? size : align64(size, 65536);
+   const bool reusable = w->reuse_enabled && !host && !opaque &&
+      !requested_va && alignment == 65536 && flags == TU_BO_ALLOC_NO_FLAGS &&
+      base && base->type == VK_OBJECT_TYPE_DEVICE_MEMORY &&
+      properties == dev->physical_device->memory.types[0] &&
+      alloc_size && alloc_size <= ARRAY_SIZE(w->reuse) * 65536;
+   if (reusable) {
+      if (auto cached = wddm_take_reusable(dev, alloc_size)) {
+         cached->refcnt = 1;
+         cached->base = base;
+         cached->name = tu_debug_bos_add(dev, cached->size, name);
+         tu_dump_bo_init(dev, cached);
+         *out = cached;
+         return VK_SUCCESS;
+      }
+   }
+
    auto bo = (struct tu_bo *)calloc(1, sizeof(struct tu_bo));
    if (!bo)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   bo->size = host ? size : align64(size, 65536);
+   bo->size = alloc_size;
+   bo->wddm_reusable = reusable;
    alignas(8) uint32_t data[304 / 4] = {};
    data[0] = sizeof(data);
    data[4] = bo->size;

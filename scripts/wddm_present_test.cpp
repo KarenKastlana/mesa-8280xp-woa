@@ -17,6 +17,9 @@ int main(int argc, char **argv)
 {
    setvbuf(stdout, nullptr, _IONBF, 0);
    const char *mode = argc > 1 ? argv[1] : "";
+   const bool child = !strcmp(mode, "--child");
+   if (child)
+      REQUIRE(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
    const bool disabled = !strcmp(mode, "--disabled");
    const bool sync = !strcmp(mode, "--sync");
    const bool lost = !strcmp(mode, "--lost");
@@ -65,6 +68,16 @@ int main(int argc, char **argv)
    HWND hwnd = CreateWindowExW(0, L"STATIC", L"Turnip present wait", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                48, 48, 384, 272, nullptr, nullptr, module, nullptr);
    REQUIRE(hwnd);
+   HWND parent = nullptr;
+   if (child) {
+      parent = hwnd;
+      REQUIRE(SetWindowPos(parent, nullptr, 0, 0, 2360, 1510, SWP_NOZORDER));
+      const DWORD ex = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+      hwnd = CreateWindowExW(ex, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+                             0, 0, 2305, 1441, parent, nullptr, module, nullptr);
+      REQUIRE(hwnd && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ex) == ex);
+      REQUIRE(SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA));
+   }
    MSG msg;
    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
       DispatchMessageW(&msg);
@@ -92,7 +105,7 @@ int main(int argc, char **argv)
    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
    ci.surface = surface;
    ci.minImageCount = count;
-   ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+   ci.imageFormat = child ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
    ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
    ci.imageExtent = caps.currentExtent;
    ci.imageArrayLayers = 1;
@@ -228,5 +241,6 @@ int main(int argc, char **argv)
    vkDestroySurfaceKHR(inst, surface, nullptr);
    vkDestroyInstance(inst, nullptr);
    if (hwnd) DestroyWindow(hwnd);
+   if (parent) DestroyWindow(parent);
    puts("present test PASS");
 }
