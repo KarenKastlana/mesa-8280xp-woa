@@ -131,10 +131,6 @@ tu_env_init_once(void)
 {
    const char *debug_env = os_get_option("TU_DEBUG");
    tu_env.start_debug = tu_env.debug = parse_debug_string(debug_env, tu_debug_options);
-#ifdef _WIN32
-   if (!debug_env || !debug_env[0])
-      tu_env.start_debug = tu_env.debug = TU_DEBUG_SYSMEM;
-#endif
 
    if (TU_DEBUG(STARTUP))
       mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());

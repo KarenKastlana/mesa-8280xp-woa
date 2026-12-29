@@ -110,6 +110,13 @@ int main(int argc, char **argv)
    ci.imageExtent = caps.currentExtent;
    ci.imageArrayLayers = 1;
    ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   if (child && argc > 2) {
+      REQUIRE(argc == 3 && (!strcmp(argv[2], "23") || !strcmp(argv[2], "151")));
+      ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (!strcmp(argv[2], "151"))
+         ci.imageUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+      REQUIRE((caps.supportedUsageFlags & ci.imageUsage) == ci.imageUsage);
+   }
    ci.preTransform = caps.currentTransform;
    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    ci.presentMode = burst ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;

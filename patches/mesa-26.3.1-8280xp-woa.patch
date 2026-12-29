@@ -7293,21 +7293,17 @@ diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
 --- a/src/freedreno/vulkan/tu_util.cc
 +++ b/src/freedreno/vulkan/tu_util.cc
-@@ -129,7 +129,12 @@ tu_env_deinit(void)
+@@ -129,7 +129,8 @@ tu_env_deinit(void)
  static void
  tu_env_init_once(void)
  {
 -   tu_env.start_debug = tu_env.debug = parse_debug_string(os_get_option("TU_DEBUG"), tu_debug_options);
 +   const char *debug_env = os_get_option("TU_DEBUG");
 +   tu_env.start_debug = tu_env.debug = parse_debug_string(debug_env, tu_debug_options);
-+#ifdef _WIN32
-+   if (!debug_env || !debug_env[0])
-+      tu_env.start_debug = tu_env.debug = TU_DEBUG_SYSMEM;
-+#endif
  
     if (TU_DEBUG(STARTUP))
        mesa_logi("TU_DEBUG=0x%" PRIx64, tu_env.debug.load());
-@@ -601,7 +606,11 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
+@@ -601,7 +602,11 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
     pthread_mutex_lock(&device->submit_mutex);
  
     struct timespec current_time;
@@ -9779,7 +9775,7 @@ diff --git a/src/vulkan/wsi/wsi_win32_pm.h b/src/vulkan/wsi/wsi_win32_pm.h
 new file mode 100644
 --- /dev/null
 +++ b/src/vulkan/wsi/wsi_win32_pm.h
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,222 @@
 +using Microsoft::WRL::ComPtr;
 +
 +struct pm_module {
@@ -9828,6 +9824,10 @@ new file mode 100644
 +   HWND wnd = surface->base.hwnd;
 +   RECT rect;
 +   DWORD pid = 0;
++   const VkImageUsageFlags2KHR allowed_usage =
++      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 +   const auto usage = vk_swapchain_usage_flags(ci);
 +   if (!IsWindow(wnd) || !GetWindowThreadProcessId(wnd, &pid) ||
 +       pid != GetCurrentProcessId() ||
@@ -9839,8 +9839,7 @@ new file mode 100644
 +       ci->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
 +       ci->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
 +       !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-+       (usage & ~(VkImageUsageFlags2KHR)(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
++       (usage & ~allowed_usage) ||
 +       vk_find_struct_const(ci->pNext, IMAGE_COMPRESSION_CONTROL_EXT))
 +      return false;
 +

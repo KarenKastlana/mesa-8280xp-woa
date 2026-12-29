@@ -46,6 +46,10 @@ wsi_pm_candidate(wsi_win32_surface *surface, wsi_device *wsi,
    HWND wnd = surface->base.hwnd;
    RECT rect;
    DWORD pid = 0;
+   const VkImageUsageFlags2KHR allowed_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
    const auto usage = vk_swapchain_usage_flags(ci);
    if (!IsWindow(wnd) || !GetWindowThreadProcessId(wnd, &pid) ||
        pid != GetCurrentProcessId() ||
@@ -57,8 +61,7 @@ wsi_pm_candidate(wsi_win32_surface *surface, wsi_device *wsi,
        ci->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
        ci->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
        !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-       (usage & ~(VkImageUsageFlags2KHR)(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ||
+       (usage & ~allowed_usage) ||
        vk_find_struct_const(ci->pNext, IMAGE_COMPRESSION_CONTROL_EXT))
       return false;
 

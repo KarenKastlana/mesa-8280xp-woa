@@ -25,7 +25,9 @@ Toolbox option 1 writes the following values for the current Windows account. Op
 | `MESA_SHADER_CACHE_DIR` | `%LOCALAPPDATA%\Turnip\shader_cache` |
 | `MESA_SHADER_CACHE_MAX_SIZE` | `2G` |
 
-Restart the application and any parent launcher after switching. For per-app Vulkan use, choose option 3 and start with standard mode. Turbo changes two experimental rendering flags. Leave it off when diagnosing compatibility.
+Restart the application and any parent launcher after switching. For per-app Vulkan use, choose option 3 and start with standard mode. Turbo enables only the experimental `TU_MUTABLE_UBWC=1` setting. Leave it off when diagnosing compatibility.
+
+Windows uses Turnip's automatic GMEM and system memory selection when `TU_DEBUG` is unset or empty. Set `TU_DEBUG=sysmem` for a per-application fallback or `TU_DEBUG=gmem` to request GMEM where supported.
 
 ## OpenGL through Zink
 

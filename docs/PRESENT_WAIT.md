@@ -17,7 +17,7 @@ The instance ceiling in `tu_device.cc` is 1.4.363. The physical device property 
 
 ## Child windows and transient memory
 
-With `TU_WSI_NATIVE_PM=1`, an opaque RGBA8 UNORM swapchain on a same-process layered, transparent child HWND can use native UBWC buffers. The visual attaches to the child. The original BGRA top-level path remains available. The client size must match and usage must be color attachment with optional transfer destination. Unsupported layouts or failed initialization fall back to normal Win32 presentation. Check for `backend=Native-PM` and `blit=0` with `TU_WSI_INFO=1`. Presentation buffer availability can limit throughput at high frame rates.
+With `TU_WSI_NATIVE_PM=1`, an opaque RGBA8 UNORM swapchain on a same-process layered, transparent child HWND can use native UBWC buffers. The visual attaches to the child. The original BGRA top-level path remains available. The client size must match. Color attachment usage is required. Transfer source, transfer destination, sampled and input attachment usage are optional. Storage and all other usage bits exclude native PM. Unsupported layouts or failed initialization fall back to normal Win32 presentation. Check for `backend=Native-PM` and `blit=0` with `TU_WSI_INFO=1`. Presentation buffer availability can limit throughput at high frame rates.
 
 WDDM keeps up to six mapped private type-0 allocations per 64 KiB size class through 256 KiB. They become reusable only after completion on every queue and are cleared on reuse. Set `TU_WDDM_BO_CACHE=0` to disable reuse for comparison and `TU_WDDM_PROFILE=1` for paging statistics.
 
@@ -29,6 +29,8 @@ Compile [wddm_present_test.cpp](../scripts/wddm_present_test.cpp) as C++17 again
 | --- | --- | --- |
 | none | none | D3D11 flip FIFO, resize |
 | `--child` | `TU_WSI_NATIVE_PM=1` | 2305 × 1441 RGBA8 layered child, native PM, resize |
+| `--child 23` | `TU_WSI_NATIVE_PM=1` | Native PM with both transfer bits and sampled usage |
+| `--child 151` | `TU_WSI_NATIVE_PM=1` | Same with input attachment usage |
 | `--lost` | none | Destroyed HWND |
 | `--sync` | `TU_WSI_SYNC=1` | Synchronous presentation |
 | none | `TU_WSI_GDI=1` | GDI direct DIB |
@@ -36,7 +38,7 @@ Compile [wddm_present_test.cpp](../scripts/wddm_present_test.cpp) as C++17 again
 | `--disabled` | `TU_WDDM_PRESENT_WAIT=0` | Extension, feature and device command absent, ordinary presents work |
 | `--burst` | none | 20-image mailbox FIFO ordering under a blocked submission |
 
-For the child test embed [the compatibility manifest](../scripts/wddm_present_test.manifest) using the linker options `/MANIFEST:EMBED /MANIFESTINPUT:wddm_present_test.manifest`. The test checks that Windows retained the layered style.
+For the child test embed [the compatibility manifest](../scripts/wddm_present_test.manifest) using the linker options `/MANIFEST:EMBED /MANIFESTINPUT:wddm_present_test.manifest`. The test checks that Windows retained the layered style. The optional child argument changes the requested usage mask. Check the log for `PM candidate=1` and `backend=Native-PM`. These presentation tests do not validate shader reads.
 
 The asynchronous tests hold GPU work behind a timeline semaphore. They check zero and 5 ms waits before signaling it, then infinite and finite success, sparse 64-bit IDs and ID zero. A second blocked submission stays pending while resize or window destruction interrupts a waiter.
 
