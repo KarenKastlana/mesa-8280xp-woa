@@ -1,6 +1,6 @@
-# Win32 presentation on WDDM
+# Win32 present IDs and waits
 
-The WDDM development build enables `VK_KHR_present_id` and `VK_KHR_present_wait` together by default. Set `TU_WDDM_PRESENT_WAIT=0` for one process before instance creation to hide both extensions and features. Ordinary presentation remains available. This change leaves GSL extension exposure and the two version 2 extensions unchanged.
+Both release builds enable `VK_KHR_present_id` and `VK_KHR_present_wait` together by default. Set `TU_WSI_PRESENT_WAIT=0` on GSL or `TU_WDDM_PRESENT_WAIT=0` on WDDM before instance creation to hide both extensions and features. DXGI and GDI are available on both backends. Native PM cases require WDDM.
 
 ## Completion and timing
 
@@ -35,7 +35,7 @@ Compile [wddm_present_test.cpp](../scripts/wddm_present_test.cpp) as C++17 again
 | `--sync` | `TU_WSI_SYNC=1` | Synchronous presentation |
 | none | `TU_WSI_GDI=1` | GDI direct DIB |
 | none | `TU_WSI_NATIVE_PM=1` | Native PM with UBWC, zero blits |
-| `--disabled` | `TU_WDDM_PRESENT_WAIT=0` | Extension, feature and device command absent, ordinary presents work |
+| `--disabled` | `TU_WSI_PRESENT_WAIT=0` (GSL) or `TU_WDDM_PRESENT_WAIT=0` (WDDM) | Extension, feature and device command absent, ordinary presents work |
 | `--burst` | none | 20-image mailbox FIFO ordering under a blocked submission |
 
 For the child test embed [the compatibility manifest](../scripts/wddm_present_test.manifest) using the linker options `/MANIFEST:EMBED /MANIFESTINPUT:wddm_present_test.manifest`. The test checks that Windows retained the layered style. The optional child argument changes the requested usage mask. Check the log for `PM candidate=1` and `backend=Native-PM`. These presentation tests do not validate shader reads.

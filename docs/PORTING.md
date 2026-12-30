@@ -18,23 +18,13 @@ The generated entry tables use weak symbols for optional functions. With the obs
 
 When updating Mesa or LLVM, review the generated table format, decorated names and GPU generation template values. Validate instance creation and actual GPU work from all three client architectures. The [recorded results](EVIDENCE_INDEX.md) give a baseline.
 
-## December 27, 2026 backends
+## Windows backends
 
-[GSL Stable](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261227) · [WDDM Preview](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261227)
+The recommended WDDM backend uses the Qualcomm kernel driver directly through Windows graphics kernel interfaces. The GSL fallback uses `libgsluser.dll`. Both let Turnip select GMEM or sysmem per render pass and support Win32 present IDs and waits.
 
-- Backports 17 fixes from Mesa 26.3.2, 26.3.3 and main, including Akisaira’s `e3a40700`.
-- Adreno 690 enables LRZ fast clear, direction tracking and feedback by default. Turnip allocates LRZ fast-clear metadata for feedback and guards fast clear in secondary command buffers. `FD_LRZ_FLUSH` followed by WFI orders subsequent work.
-- Win32 presentation propagates fence wait failures, skips failed frames and synchronizes swapchain status.
-- WDDM Preview retains Bridge Cut #1 and swap-pop BO retirement, with KMT destruction outside the retirement lock. A single paging wait covers `MapGpuVirtualAddress` and `MakeResident`, improving BO allocation by 21–26% in the measured workload. Set `TU_WDDM_PROFILE=1` for paging metrics.
-- WDDM enables Win32 external memory, semaphores and fences by default. `TU_WSI_NATIVE_PM=1` opts into the experimental native UBWC presentation path through `IPresentationManager`.
+On WDDM, set `TU_WSI_NATIVE_PM=1` to use Presentation Manager for eligible UBWC swapchains. Use `TU_WDDM_EXTERNAL_MEMORY=0`, `TU_WDDM_EXTERNAL_SEMAPHORE=0` or `TU_WDDM_EXTERNAL_FENCE=0` to disable the corresponding interop extension. Set `TU_WDDM_EXTERNAL_MEMORY_HOST=0` to disable host pointer import.
 
-Set `TU_A690_LRZ_FAST_CLEAR=0`, `TU_A690_LRZ_DIR_TRACKING=0` or `TU_A690_LRZ_FEEDBACK=0` to disable the corresponding feature. `TU_A690_LRZ_SYNC_MODE` defaults to `flush_wfi` and also accepts `rb_done` and `off`. The A690 pre-CCU and post-compute waits default to enabled and accept `TU_A690_CCU_WFI=0` and `TU_A690_COMPUTE_WFI=0`. Scoped draw synchronization is opt-in via `TU_A690_DRAW_SYNC=1`.
-
-On WDDM, use `TU_WDDM_EXTERNAL_MEMORY=0`, `TU_WDDM_EXTERNAL_MEMORY_HOST=0`, `TU_WDDM_EXTERNAL_SEMAPHORE=0` or `TU_WDDM_EXTERNAL_FENCE=0` to disable the corresponding interop extension. The experimental presentation path resolves optional DLL entry points at runtime.
-
-- 3DMark Steel Nomad Light Vulkan · **1,039–1,041** at **7.70–7.72 FPS**, about **88%** of native **1,187**.
-- MuMu LuDaShi · **2,173,588 total / 1,587,978 GPU**.
-- MuMu AnTuTu · **1,330,974 total / 261,654 GPU / 246,644 UX**.
+Set `TU_A690_LRZ_FAST_CLEAR=0`, `TU_A690_LRZ_DIR_TRACKING=0` or `TU_A690_LRZ_FEEDBACK=0` to disable the corresponding feature. `TU_A690_LRZ_SYNC_MODE` defaults to `flush_wfi` and also accepts `rb_done` and `off`. The A690 pre-CCU and post-compute waits default to enabled. Both builds accept `TU_A690_CCU_WFI=0`. WDDM also accepts `TU_A690_COMPUTE_WFI=0`. Scoped draw synchronization is opt-in via `TU_A690_DRAW_SYNC=1`.
 
 ## Adapted changes
 
@@ -52,7 +42,7 @@ The project credits [strongtz/mesa](https://github.com/strongtz/mesa), [happyme5
 | `eca2f80c` | `gaokun3-dev/mesa` (Akisaira) | Initialize `dynamic_offset_loc` to `UINT32_MAX` and clamp/pad constant loads on A690 |
 | `40266521` | `gaokun3-dev/mesa` (Akisaira) | Write typed zero for undefined `ir3` phi sources |
 
-## Experimental WDDM backend
+## WDDM kernel interface
 
 The [SC8280XP backend](../mesa/src/freedreno/vulkan/tu_knl_wddm.cc) and
 [standalone probe](../scripts/wddm_probe.cpp) adapt the context, allocation,
@@ -81,5 +71,5 @@ and verifies CPU readback of a 64 KiB allocation. The submission test also
 checks a GPU-written marker and a monitored fence. Only run the latter
 two on a test system with the matching driver. Save open work first.
 
-Local ARM64, ARM64EC and x64 tests loaded the same experimental ARM64X ICD,
+Local ARM64, ARM64EC and x64 tests loaded the same early WDDM ARM64X ICD,
 checked 256 compute results and read back a 256 by 256 triangle. The initial hidden-window check exercised presentation calls. See the [validation record](EVIDENCE_INDEX.md) for subsequent visible-window and interop results.
