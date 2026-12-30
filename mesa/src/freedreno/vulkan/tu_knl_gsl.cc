@@ -862,9 +862,22 @@ static VkResult
 vk_gsl_sync_wait(struct vk_device *device, struct vk_sync *sync, uint64_t wait_value,
                  enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
+   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
+
+   /* Mesa may defer the submission that arms a fence while waiting for a
+    * timeline point. Keep waiting until the submission publishes its state.
+    */
+   while (__atomic_load_n(&s->syncobj.state, __ATOMIC_ACQUIRE) ==
+          GSL_SYNCOBJ_STATE_UNSIGNALED) {
+      if (vk_device_is_lost_no_report(device))
+         return VK_ERROR_DEVICE_LOST;
+      if ((uint64_t)os_time_get_nano() >= abs_timeout_ns)
+         return VK_TIMEOUT;
+      Sleep(1);
+   }
+
    if (wait_flags & VK_SYNC_WAIT_PENDING)
       return VK_SUCCESS;
-   struct vk_gsl_syncobj *s = container_of(sync, struct vk_gsl_syncobj, vk);
    return gsl_syncobj_wait(&s->syncobj, abs_timeout_ns);
 }
 
@@ -873,14 +886,10 @@ vk_gsl_sync_wait_many(struct vk_device *device, uint32_t wait_count,
                       const struct vk_sync_wait *waits,
                       enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
 {
-   if (wait_flags & VK_SYNC_WAIT_PENDING)
-      return VK_SUCCESS;
-
    if (wait_count && (wait_flags & VK_SYNC_WAIT_ANY)) {
       for (uint32_t next = 0;; next = (next + 1) % wait_count) {
          for (uint32_t i = 0; i < wait_count; i++) {
-            struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
-            VkResult result = gsl_syncobj_wait(&s->syncobj, 0);
+            VkResult result = vk_gsl_sync_wait(device, waits[i].sync, 0, wait_flags, 0);
             if (result != VK_TIMEOUT)
                return result;
          }
@@ -890,8 +899,7 @@ vk_gsl_sync_wait_many(struct vk_device *device, uint32_t wait_count,
           * slice so one pending fence cannot starve the other contexts.
           */
          uint64_t slice = MIN2(abs_timeout_ns, (uint64_t)os_time_get_nano() + 1000000ull);
-         struct vk_gsl_syncobj *s = container_of(waits[next].sync, struct vk_gsl_syncobj, vk);
-         VkResult result = gsl_syncobj_wait(&s->syncobj, slice);
+         VkResult result = vk_gsl_sync_wait(device, waits[next].sync, 0, wait_flags, slice);
          if (result != VK_TIMEOUT)
             return result;
          if ((uint64_t)os_time_get_nano() < slice)
@@ -899,8 +907,7 @@ vk_gsl_sync_wait_many(struct vk_device *device, uint32_t wait_count,
       }
    } else {
       for (uint32_t i = 0; i < wait_count; i++) {
-         struct vk_gsl_syncobj *s = container_of(waits[i].sync, struct vk_gsl_syncobj, vk);
-         VkResult res = gsl_syncobj_wait(&s->syncobj, abs_timeout_ns);
+         VkResult res = vk_gsl_sync_wait(device, waits[i].sync, 0, wait_flags, abs_timeout_ns);
          if (res != VK_SUCCESS)
             return res;
       }

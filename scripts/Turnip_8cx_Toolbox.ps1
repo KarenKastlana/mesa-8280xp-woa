@@ -89,7 +89,7 @@ function Launch-IsolatedTurnip {
 
     Write-Host "`n选择运行模式："
     Write-Host "  [A] 标准安全模式（默认推荐，兼容 Eden 模拟器及所有游戏）"
-    Write-Host "  [B] 跑分 Turbo 模式（开启 TU_EARLY_PREAMBLE_PS=1 + TU_MUTABLE_UBWC=1，适合 3DMark，勿用于 Eden）"
+    Write-Host "  [B] 跑分 Turbo 模式（开启 TU_MUTABLE_UBWC=1，适合 3DMark，勿用于 Eden）"
     $mode = (Read-Host "模式 (A/B) [默认 A]").Trim().ToUpper()
 
     if (-not (Test-Path $IcdArm64X)) {
@@ -110,12 +110,11 @@ function Launch-IsolatedTurnip {
         $env:VK_DRIVER_FILES       = $IcdArm64X
         $env:VK_ICD_FILENAMES      = $IcdArm64X
         $env:MESA_SHADER_CACHE_DIR = $CacheDir
+        Remove-Item Env:TU_EARLY_PREAMBLE_PS -ErrorAction SilentlyContinue
         if ($mode -eq "B") {
-            $env:TU_EARLY_PREAMBLE_PS = "1"
             $env:TU_MUTABLE_UBWC      = "1"
             Write-Host "`n[启动] Turbo 模式 -> $exe" -ForegroundColor Yellow
         } else {
-            Remove-Item Env:TU_EARLY_PREAMBLE_PS -ErrorAction SilentlyContinue
             Remove-Item Env:TU_MUTABLE_UBWC -ErrorAction SilentlyContinue
             Write-Host "`n[启动] 标准安全模式 -> $exe" -ForegroundColor Green
         }

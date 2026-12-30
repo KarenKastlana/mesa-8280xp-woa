@@ -222,6 +222,9 @@ static void
 get_device_extensions(const struct tu_physical_device *device,
                       struct vk_device_extension_table *ext)
 {
+#if defined(TU_USE_WSI_PLATFORM) && defined(_WIN32)
+   const bool present_wait = debug_get_bool_option("TU_WSI_PRESENT_WAIT", true);
+#endif
    bool has_gralloc = vk_android_get_ugralloc() != NULL;
    /* device->has_raytracing contains the value of the SW fuse. If the
     * device doesn't have a fuse (i.e. a740), we have to ignore it because
@@ -285,7 +288,10 @@ get_device_extensions(const struct tu_physical_device *device,
       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
-#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
+#if defined(TU_USE_WSI_PLATFORM) && defined(_WIN32)
+      .KHR_present_id = present_wait,
+      .KHR_present_wait = present_wait,
+#elif defined(TU_USE_WSI_PLATFORM)
       .KHR_present_id = true,
       .KHR_present_id2 = true,
       .KHR_present_wait = true,
@@ -665,13 +671,8 @@ tu_get_features(struct tu_physical_device *pdevice,
    /* VK_KHR_pipeline_executable_properties */
    features->pipelineExecutableInfo = true;
 
-#if defined(TU_USE_WSI_PLATFORM) && !defined(_WIN32)
-   /* VK_KHR_present_id */
-   features->presentId = true;
-
-   /* VK_KHR_present_wait */
-   features->presentWait = true;
-#endif
+   features->presentId = pdevice->vk.supported_extensions.KHR_present_id;
+   features->presentWait = pdevice->vk.supported_extensions.KHR_present_wait;
 
    /* VK_KHR_shader_clock */
    features->shaderSubgroupClock = true;

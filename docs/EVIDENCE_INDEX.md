@@ -4,6 +4,21 @@
 
 Tests on 16 December 2026 used a HUAWEI MateBook E Go with Windows 11 on Arm, Snapdragon 8cx Gen 3 and Adreno 690. Two different builds were tested. Both report Vulkan 1.3.363, so the API version alone cannot identify the file.
 
+## December 30, 2026 milestone
+
+WDDM is the official recommended release. GSL is the legacy fallback. Both packages use Vulkan 1.3.363 on Adreno 690 and a relative ARM64X ICD manifest for all three client architectures.
+
+| Backend | Release | Turnip DLL SHA-256 |
+| --- | --- | --- |
+| WDDM Official | [20261230 WDDM](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261230) | `107237724437f7c50e8268e248b35429e79993e89b0e27e0e095f8bce9b84f73` |
+| GSL fallback | [20261230 GSL](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261230) | `7d66db4265ada07848ad0db6a5c81bd5529bed4909facaea3e5b25be5b7dc5b6` |
+
+Both backends passed compute, triangle readback and visible Win32 presentation with `TU_DEBUG` unset on ARM64, ARM64EC and x64. The triangle readback SHA-256 was `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`. GSL passed 30 targeted processes, ten per architecture. These cover compute and triangle rendering, visible presentation, 15 LRZ subcases per architecture, 4/60-byte offset staging uploads, and six present-ID configurations (DXGI, GDI, synchronous presentation, surface loss, extension opt-out and a 20-image mailbox swapchain).
+
+The verified WDDM DLL comes from `010de0f`. Its regression logs record 40 standard, 12 interop, 7 supplemental, 21 present-wait and 9 layered child presentation passes. For each architecture, layered RGBA8 ANGLE usage 23 and 151 matched desktop and image readback pixels with `TU_WSI_NATIVE_PM=1` and `blit=0`.
+
+The WDDM benchmarks and screenshots are in the [release overview](../README.md#wddm-benchmarks). The 12.1% AnTuTu uplift compares GPU scores (328,484 versus 293,114 on stock Qualcomm Vulkan 1.1). The 90.5% 3DMark comparison uses the cold score (1,074 versus 1,187 native). The Seer comparison is a reported 2K forced-GMEM run. See the [presentation guide](PRESENT_WAIT.md) for backend settings and test details.
+
 ## December 27, 2026 release
 
 GSL passed 6/6. WDDM passed 6/6 render and visible-window checks, 30/30 external-sharing matrix checks, 3/3 external-fence checks and the default LRZ suite. Each backend used a single ARM64X ICD across ARM64, ARM64EC and x64. The default tests ran with zero `TU_*` variables. Triangle readback SHA-256 was `38932e4666c6891f5eedcb96ac5a77b0acb30f814182debaf12d24f562525ff0`.
@@ -12,6 +27,8 @@ GSL passed 6/6. WDDM passed 6/6 render and visible-window checks, 30/30 external
 | --- | --- | --- | --- |
 | GSL Stable | [mesa-turnip-26.3.1-8280xp-arm64x-20261227.zip](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261227) | `3e73ebac56be4d9b979d68125e42a651284e68e1f2fb1a2d756f79b89cf77f8c` | `2e58843e73f63041e9467dc217d83af6c030ab03e3f681328fc46d6d61c21e0b` |
 | WDDM Preview | [mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261227.zip](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261227) | `6791235ab879c5b1804ef18f32b07a6a6f1e6e1a969632dd3748a0c305a7a572` | `b650674e5fd32bd67ac87235cdb68a62bc3671e6e60229df5e0a920c2861d939` |
+
+The release enabled LRZ fast clear, direction tracking and feedback by default on Adreno 690 and added ordered LRZ flushing. It propagated Win32 fence failures to swapchain status. WDDM Preview enabled external memory, semaphores and fences by default and offered opt-in Native PM. Its combined paging wait improved BO allocation by 21–26% in the measured workload.
 
 Milestone benchmark results from the project’s test runs
 
