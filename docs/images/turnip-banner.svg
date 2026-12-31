@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="title">
+  <title id="title">Mesa Turnip · Snapdragon 8cx Gen 3 · Adreno 690</title>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".35">
+      <stop stop-color="#081929"/><stop offset=".41" stop-color="#10263b"/>
+      <stop offset=".74" stop-color="#394765"/><stop offset="1" stop-color="#b36574"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#ffedac"/><stop offset=".64" stop-color="#ffad69"/><stop offset="1" stop-color="#fb6853"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff9a63" stop-opacity=".68"/><stop offset="1" stop-color="#fc7863" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame"><rect width="1200" height="320" rx="20"/></clipPath>
+    <path id="star" d="M0-6 1-1 6 0 1 1 0 6-1 1-6 0-1-1Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="320" fill="url(#sky)"/>
+    <circle cx="936" cy="170" r="320" fill="url(#glow)"/>
+    <g fill="#ffe7c8">
+      <use href="#star" x="740" y="65"/><use href="#star" x="1088" y="43"/>
+      <circle cx="662" cy="98" r="2"/><circle cx="810" cy="31" r="1.6"/>
+      <circle cx="576" cy="47" r="1.5"/><circle cx="695" cy="38" r="1"/>
+    </g>
+    <circle cx="936" cy="157" r="106" fill="url(#sun)"/>
+    <g fill="none" stroke="#ffdda2" opacity=".52">
+      <circle cx="936" cy="157" r="119"/>
+      <path d="M780 111h125m58 20h159m-338 10h85m-70 25h190"/>
+    </g>
+    <path fill="#dd7664" d="M525 263 663 204 737 207 766 189 826 175 845 175 868 190 955 211 1053 170 1200 116V320H525Z"/>
+    <path fill="#99485a" d="M610 269 711 216 756 204 795 207 807 193 823 195 852 210 907 226 975 207 1010 167 1052 163 1067 131 1076 99 1162 91 1186 152 1200 158V320H610Z"/>
+    <path fill="#fe9663" d="m975 207 35-40 42-4 15-32 9-32 86-8-75 15-7 39-18 24-39 4Z"/>
+    <path fill="#442f4d" d="M395 320 630 239 705 216 731 192 744 144 756 140 763 118 821 118 828 128 853 130 864 171 873 179 881 206 945 237 1021 248 1200 189V320Z"/>
+    <path fill="#ef7756" d="m763 118 58 0 7 10 25 2 11 41 9 8 8 27 64 31-75-26-15-25-7-38-6 35-9-46-14-5-4-10Z"/>
+    <path fill="#713951" d="m781 138 8 48-14 39 3-44Zm29-9 4 41 9 23-12-5-5 22Z"/>
+    <path fill="#14293e" d="M0 272 240 287 451 260 530 263 661 217 735 222 777 241 866 252 937 274 1114 212 1200 166V320H0Z"/>
+    <path fill="#081929" d="M0 300 366 292 566 280 693 248 768 273 883 291 990 259 1067 240 1125 201 1200 183V320H0Z"/>
+    <g fill="none" stroke="#61d5c7" opacity=".78" stroke-width="2">
+      <path d="M0 272h364l70 20h110l128-31 68 12 117 34 184-48 62-11 97-42"/>
+      <path opacity=".58" d="M0 284h361l70 20h115l126-31 66 12 116 34 189-49 65-11 92-40"/>
+      <path opacity=".3" d="M0 296h358l70 20h120l124-31 64 12 116 34 195-50 65-11 88-38"/>
+    </g>
+    <g font-family="Segoe UI, Helvetica, Arial, sans-serif">
+      <text x="60" y="82" font-size="21" font-weight="600" letter-spacing="4" fill="#80e3d3">WINDOWS ON ARM</text>
+      <text x="54" y="173" font-size="84" font-weight="700" letter-spacing="-3" fill="#fff8ed">Mesa Turnip</text>
+      <text x="60" y="224" font-size="29" fill="#d0dfe8">Snapdragon 8cx Gen 3 · Adreno 690</text>
+    </g>
+  </g>
+</svg>
