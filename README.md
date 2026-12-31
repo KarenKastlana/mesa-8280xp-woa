@@ -11,6 +11,8 @@
 
 Run **Vulkan 1.3.363** apps on Windows 11 on Arm with the Snapdragon 8cx Gen 3. Turnip connects Mesa to the Adreno 690 through the installed Qualcomm graphics driver. Both downloads include Zink for OpenGL.
 
+![Vulkan support on the same Adreno 690 laptop: Qualcomm 1.1, Microsoft compatibility pack 1.2, Mesa Turnip 1.3](docs/vulkan-en.svg)
+
 ## Download
 
 | Mesa 26.3.1 · 30 December 2026 | Which build should I use? |

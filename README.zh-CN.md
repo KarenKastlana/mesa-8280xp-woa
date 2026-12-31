@@ -11,6 +11,8 @@
 
 让骁龙 8cx Gen 3 上的 Windows 11 应用用上 **Vulkan 1.3.363**。Turnip 通过已安装的高通显卡驱动访问 Adreno 690，发行包还包含用于 OpenGL 的 Zink。
 
+![同一台 Adreno 690 电脑上的 Vulkan 版本对比：高通原厂驱动 1.1、微软兼容包 1.2、Mesa Turnip 1.3](docs/vulkan-zh.svg)
+
 ## 下载驱动
 
 | Mesa 26.3.1 · 2026 年 12 月 30 日 | 怎么选 |
