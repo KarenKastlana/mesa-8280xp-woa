@@ -1,32 +1,57 @@
-# Mesa Turnip for Snapdragon 8cx Gen 3
+<h1 align="center">
+  <img src="docs/images/turnip-banner.svg" width="100%" alt="Mesa Turnip · Snapdragon 8cx Gen 3 · Adreno 690">
+</h1>
 
-[WDDM Official · Latest](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261230) · [GSL Legacy · Stable fallback](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261230) · [简体中文](README.zh-CN.md) · [Documentation](docs/README.md)
+<p align="center">
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="docs/INSTALL.md">Install &amp; uninstall</a> ·
+  <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a> ·
+  <a href="docs/README.md">Documentation</a>
+</p>
 
-Mesa Vulkan 1.3.363 for Adreno 690 on Windows 11 on Arm. A single ARM64X driver supports ARM64, ARM64EC and x64 clients. Both packages include Zink for OpenGL and use the installed Qualcomm graphics driver.
+Run **Vulkan 1.3.363** apps on Windows 11 on Arm with the Snapdragon 8cx Gen 3. Turnip connects Mesa to the Adreno 690 through the installed Qualcomm graphics driver. Both downloads include Zink for OpenGL.
 
-## December 30, 2026 milestone release
+## Download
 
-**WDDM graduates from preview to the official recommended backend and is the Latest release on GitHub.** GSL remains available as the stable legacy fallback.
+| Mesa 26.3.1 · 30 December 2026 | Which build should I use? |
+| :--- | :--- |
+| **[↓ Download WDDM (ZIP)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/download/v26.3.1-8280xp-arm64x-wddm-20261230/mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261230.zip)** | **Recommended** for most apps and games. |
+| [↓ Download GSL (ZIP)](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/download/v26.3.1-8280xp-arm64x-20261230/mesa-turnip-26.3.1-8280xp-arm64x-20261230.zip) | Try this fallback if an app has trouble with WDDM. |
 
-- **Windows render mode.** Both backends restore automatic GMEM/sysmem selection with `tu_autotune` when `TU_DEBUG` is unset. In a reported 2K MuMu run of Seer, explicitly selecting GMEM raised frame rates from about 33 to 63+ FPS and reduced GPU 3D load from up to 98% to around 60%. Turbo launchers drop the early fragment preamble override.
-- **Win32 external interop on WDDM.** `VK_KHR_external_memory_win32` supports bidirectional `OPAQUE_WIN32` NT handle export/import and `D3D12_RESOURCE` import. `VK_EXT_external_memory_host` provides zero-copy import of eligible host allocations through QCT 4.49 KMD `ExistingSysMem`. `VK_KHR_external_semaphore_win32` and `VK_KHR_external_fence_win32` provide external synchronization.
-- **Present IDs and waits.** `VK_KHR_present_id` and `VK_KHR_present_wait` cover DXGI and GDI on both backends and Native PM on WDDM. Completion tracks delivery to the presentation engine.
-- **Native UBWC zero-copy presentation on WDDM.** Opt in with `TU_WSI_NATIVE_PM=1`. Eligible layered `WS_CHILD` windows with RGBA8 and ANGLE usage masks 23 and 151 present directly with `blit=0`. Both backends merge eligible misaligned RGBA8 staging uploads into one rectangle. WDDM also caches small transient buffer objects.
+Each package uses one ARM64X driver for **ARM64, ARM64EC and x64** apps. Keep the Qualcomm graphics driver installed. [Release notes and checksums](docs/EVIDENCE_INDEX.md)
+
+## Try it with one app
+
+1. Extract the entire ZIP. Close the app and its launcher.
+2. Drag the app’s `.exe` onto `turnip\vulkan\run-with-turnip.cmd`.
+3. Select **Vulkan** in the app and look for **Turnip Adreno (TM) 690** as the rendering device.
+
+This selects Turnip for that launch only. To enable it for your Windows account, run `Install-Turnip.bat`. [Toolbox, OpenGL setup and removal](docs/INSTALL.md)
 
 ## WDDM benchmarks
 
-| Benchmark | Result | Comparison |
-| --- | --- | --- |
-| AnTuTu v12.0.4 in MuMu | **1,410,782** total · **328,484** GPU · 248,214 UX | GPU score **12.1% higher** than Qualcomm stock Vulkan 1.1 (293,114) |
-| LuDaShi in MuMu | **2,236,806** total · **1,625,722** GPU | |
-| 3DMark Steel Nomad Light Vulkan | **1,074** cold (7.96 FPS) · **1,050** warm | Cold score **90.5%** of Qualcomm native **1,187** |
+| AnTuTu v12.0.4 · MuMu | LuDaShi · MuMu | 3DMark Steel Nomad Light |
+| :---: | :---: | :---: |
+| **1,410,782** total | **2,236,806** total | **1,074** cold |
+| 328,484 GPU · 248,214 UX | 1,625,722 GPU | 7.96 FPS · 1,050 warm |
+| [![AnTuTu](docs/images/antutu-v12-1410k.jpg)](docs/images/antutu-v12-1410k.jpg) | [![LuDaShi](docs/images/ludashi-2236k.jpg)](docs/images/ludashi-2236k.jpg) | [![3DMark](docs/images/3dmark-snl-1074.jpg)](docs/images/3dmark-snl-1074.jpg) |
 
-| AnTuTu v12.0.4 | LuDaShi | 3DMark Steel Nomad Light |
-| --- | --- | --- |
-| [![AnTuTu 1,410,782](docs/images/antutu-v12-1410k.jpg)](docs/images/antutu-v12-1410k.jpg) | [![LuDaShi 2,236,806](docs/images/ludashi-2236k.jpg)](docs/images/ludashi-2236k.jpg) | [![3DMark 1,074 at 7.96 FPS](docs/images/3dmark-snl-1074.jpg)](docs/images/3dmark-snl-1074.jpg) |
+On this 8cx Gen 3, AnTuTu’s GPU score was **12.1% higher** than the stock Qualcomm Vulkan 1.1 score of 293,114. The cold 3DMark run reached **90.5%** of Qualcomm’s 1,187 points. Select a screenshot to see the full result.
 
-## Run one application
+**Seer in MuMu** · At 2K, a user reported that forcing GMEM raised frame rates from about 33 to over 63 FPS and reduced GPU 3D usage from a peak of 98% to around 60%. The default mode selects the rendering path automatically, so results can differ.
 
-Extract the release ZIP and drag the application onto `turnip/vulkan/run-with-turnip.cmd`. Select Vulkan in the application and look for **Turnip Adreno (TM) 690**.
+<details>
+<summary><strong>Developer notes · Rendering, memory sharing and presentation</strong></summary>
 
-[Installation](docs/INSTALL.md) · [Build guide](docs/BUILD.md) · [Validation and release history](docs/EVIDENCE_INDEX.md)
+- **Rendering.** Both backends use `tu_autotune` to select GMEM or system memory when `TU_DEBUG` is unset. Turbo launchers drop the early fragment preamble override.
+- **Win32 interop.** WDDM supports bidirectional `OPAQUE_WIN32` memory sharing, `D3D12_RESOURCE` import, external semaphores and fences. Eligible host allocations can be imported without a copy through QCT 4.49 `ExistingSysMem`.
+- **Presentation.** Both backends support `VK_KHR_present_id` and `VK_KHR_present_wait` on DXGI and GDI. WDDM also supports Native PM. Set `TU_WSI_NATIVE_PM=1` for zero-copy UBWC presentation on eligible layered RGBA8 child windows (ANGLE usage masks 23 and 151). [Requirements and completion timing](docs/PRESENT_WAIT.md)
+- **Uploads.** Both builds merge eligible misaligned RGBA8 staging uploads. WDDM also caches small transient buffers.
+
+</details>
+
+## Build from source
+
+Choose the [WDDM source](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) on `wddm` or the [GSL source](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/main) on `main`. Start with the Mesa 26.3.1 release tarball and follow the guide on your chosen branch.
+
+[Build guide](docs/BUILD.md) · [Porting and credits](docs/PORTING.md) · [Validation record](docs/EVIDENCE_INDEX.md)

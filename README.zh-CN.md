@@ -1,32 +1,57 @@
-# 适用于骁龙 8cx Gen 3 的 Mesa Turnip
+<h1 align="center">
+  <img src="docs/images/turnip-banner.svg" width="100%" alt="Mesa Turnip · Snapdragon 8cx Gen 3 · Adreno 690">
+</h1>
 
-[WDDM 正式推荐版 · 最新](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-wddm-20261230) · [GSL 旧版 · 稳定备选](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/tag/v26.3.1-8280xp-arm64x-20261230) · [English](README.md) · [文档](docs/README.md)
+<p align="center">
+  <a href="README.md">English</a> ·
+  <a href="docs/INSTALL.md">安装与还原</a> ·
+  <a href="docs/TROUBLESHOOTING.md">常见问题</a> ·
+  <a href="docs/README.md">全部文档</a>
+</p>
 
-适用于 Windows 11 on Arm 和 Adreno 690 的 Mesa Vulkan 1.3.363。一个 ARM64X 驱动支持 ARM64、ARM64EC 和 x64 客户端。两个发行包均包含用于 OpenGL 的 Zink，并依赖系统已安装的高通显卡驱动。
+让骁龙 8cx Gen 3 上的 Windows 11 应用用上 **Vulkan 1.3.363**。Turnip 通过已安装的高通显卡驱动访问 Adreno 690，发行包还包含用于 OpenGL 的 Zink。
 
-## 2026 年 12 月 30 日里程碑发布
+## 下载驱动
 
-**WDDM 结束预览，成为正式推荐后端，并标记为 GitHub 最新版本（Latest）。** GSL 继续作为稳定的旧版备选提供。
+| Mesa 26.3.1 · 2026 年 12 月 30 日 | 怎么选 |
+| :--- | :--- |
+| **[↓ 下载 WDDM 版（ZIP）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/download/v26.3.1-8280xp-arm64x-wddm-20261230/mesa-turnip-26.3.1-8280xp-arm64x-wddm-20261230.zip)** | **推荐**。第一次使用从这里开始。 |
+| [↓ 下载 GSL 版（ZIP）](https://github.com/KarenKastlana/mesa-8280xp-woa/releases/download/v26.3.1-8280xp-arm64x-20261230/mesa-turnip-26.3.1-8280xp-arm64x-20261230.zip) | 兼容备选。某个应用在 WDDM 下有问题时可以试试。 |
 
-- **Windows 自动渲染模式。** 两个后端在未设置 `TU_DEBUG` 时，均恢复由 `tu_autotune` 自动选择 GMEM 或 Sysmem。用户报告在 MuMu 以 2K 运行《赛尔号巅峰之战》时，显式启用 GMEM 后帧率由约 33 提高至 63+ FPS，GPU 3D 占用由最高 98% 降至约 60%。Turbo 启动器取消提前执行片元着色器前导指令的覆盖设置。
-- **WDDM Win32 外部互操作。** `VK_KHR_external_memory_win32` 支持双向导出与导入 `OPAQUE_WIN32` NT 句柄，并支持导入 `D3D12_RESOURCE`。`VK_EXT_external_memory_host` 通过 QCT 4.49 KMD 的 `ExistingSysMem` 零拷贝导入符合条件的主机内存。`VK_KHR_external_semaphore_win32` 和 `VK_KHR_external_fence_win32` 提供外部同步。
-- **呈现 ID 与等待。** 两个后端均在 DXGI 和 GDI 上支持 `VK_KHR_present_id` 与 `VK_KHR_present_wait`，WDDM 也支持原生 PM 路径。完成点为交付到呈现引擎。
-- **WDDM 原生 UBWC 零拷贝呈现。** 设置 `TU_WSI_NATIVE_PM=1` 启用。符合条件的 RGBA8 分层 `WS_CHILD` 窗口支持 ANGLE usage 23 和 151，实测直接呈现时 `blit=0`。两个后端均将符合条件的非对齐 RGBA8 暂存上传合并为一次矩形复制。WDDM 还缓存小型临时缓冲对象。
+两个包都用一个 ARM64X 驱动支持 **ARM64、ARM64EC 和 x64** 应用。保留电脑上已安装的高通显卡驱动。[版本说明与校验值](docs/EVIDENCE_INDEX.md)
+
+## 先试一个应用
+
+1. 完整解压 ZIP，退出要测试的应用和启动器。
+2. 把应用的 `.exe` 拖到 `turnip\vulkan\run-with-turnip.cmd` 上。
+3. 在应用里选择 **Vulkan**，确认渲染设备显示 **Turnip Adreno (TM) 690**。
+
+这样只对本次启动生效。想给 Windows 账户启用 Turnip，可运行 `Install-Turnip.bat`。[工具箱、OpenGL 设置与还原](docs/INSTALL.md)
 
 ## WDDM 实测跑分
 
-| 测试项目 | 成绩 | 对比 |
-| --- | --- | --- |
-| MuMu 安兔兔 v12.0.4 | 总分 **1,410,782** · GPU **328,484** · UX 248,214 | GPU 分数较高通原厂 Vulkan 1.1（293,114）**高 12.1%** |
-| MuMu 鲁大师 | 总分 **2,236,806** · GPU **1,625,722** | |
-| 3DMark Steel Nomad Light Vulkan | 冷跑 **1,074**（7.96 FPS）· 热跑 **1,050** | 冷跑达到高通原生 **1,187** 分的 **90.5%** |
+| 安兔兔 v12.0.4 · MuMu | 鲁大师 · MuMu | 3DMark Steel Nomad Light |
+| :---: | :---: | :---: |
+| **1,410,782** 总分 | **2,236,806** 总分 | **1,074** 冷跑 |
+| GPU 328,484 · UX 248,214 | GPU 1,625,722 | 7.96 FPS · 热跑 1,050 |
+| [![AnTuTu](docs/images/antutu-v12-1410k.jpg)](docs/images/antutu-v12-1410k.jpg) | [![LuDaShi](docs/images/ludashi-2236k.jpg)](docs/images/ludashi-2236k.jpg) | [![3DMark](docs/images/3dmark-snl-1074.jpg)](docs/images/3dmark-snl-1074.jpg) |
 
-| 安兔兔 v12.0.4 | 鲁大师 | 3DMark Steel Nomad Light |
-| --- | --- | --- |
-| [![安兔兔 1,410,782](docs/images/antutu-v12-1410k.jpg)](docs/images/antutu-v12-1410k.jpg) | [![鲁大师 2,236,806](docs/images/ludashi-2236k.jpg)](docs/images/ludashi-2236k.jpg) | [![3DMark 1,074 分，7.96 FPS](docs/images/3dmark-snl-1074.jpg)](docs/images/3dmark-snl-1074.jpg) |
+在这台 8cx Gen 3 上，安兔兔 GPU 得分比高通原厂 Vulkan 1.1 的 293,114 分高 **12.1%**。3DMark 冷跑得分为原厂 1,187 分的 **90.5%**。点击截图可查看原图。
 
-## 单独运行应用
+**MuMu 游戏实测**　用户在 2K 分辨率下运行《赛尔号巅峰之战》，手动选择 GMEM 后，帧率从约 33 提升到 63 FPS 以上，GPU 3D 占用从最高 98% 降到约 60%。默认设置会自动选择渲染模式，实际表现随场景变化。
 
-解压发行 ZIP，将应用拖到 `turnip/vulkan/run-with-turnip.cmd` 上。在应用内选择 Vulkan，确认设备为 **Turnip Adreno (TM) 690**。
+<details>
+<summary><strong>开发者信息 · 渲染、共享内存与呈现</strong></summary>
 
-[安装](docs/INSTALL.md) · [构建指南](docs/BUILD.md) · [验证与发布历史](docs/EVIDENCE_INDEX.md)
+- **自动渲染模式**　两个后端在未设置 `TU_DEBUG` 时通过 `tu_autotune` 选择 GMEM 或系统内存。Turbo 启动器已移除提前执行片元着色器前导指令的强制设置。
+- **Win32 互操作**　WDDM 支持双向共享 `OPAQUE_WIN32` 内存句柄、导入 `D3D12_RESOURCE`，以及外部信号量和栅栏。符合条件的主机内存可通过 QCT 4.49 的 `ExistingSysMem` 零拷贝导入。
+- **呈现**　两个后端在 DXGI 和 GDI 上支持 `VK_KHR_present_id` 和 `VK_KHR_present_wait`。WDDM 还支持原生 PM，设置 `TU_WSI_NATIVE_PM=1` 可为符合条件的 RGBA8 分层子窗口（ANGLE usage 23 和 151）启用 UBWC 零拷贝呈现。[适用条件与完成时机](docs/PRESENT_WAIT.md)
+- **上传**　两版均合并符合条件的非对齐 RGBA8 暂存上传。WDDM 还会缓存小型临时缓冲对象。
+
+</details>
+
+## 从源码构建
+
+[WDDM 源码](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/wddm) 位于 `wddm` 分支，[GSL 源码](https://github.com/KarenKastlana/mesa-8280xp-woa/tree/main) 位于 `main` 分支。选择对应分支后，从 Mesa 26.3.1 原始源码开始构建。
+
+[构建指南](docs/BUILD.md) · [移植与贡献](docs/PORTING.md) · [验证记录](docs/EVIDENCE_INDEX.md)
